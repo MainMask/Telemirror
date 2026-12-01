@@ -1044,6 +1044,24 @@ def test_an_old_start_button_doesnt_stop_the_mirror_once_a_pace_is_set(env):
     assert not any(env.live.past_unit in c for c in env.fake.calls if "start" in c)
 
 
+def test_yes_to_a_replay_asks_again_once_a_pace_is_set(env):
+    """Regression: «Да» to ▶️'s question started the replay unit though a pace
+    (the mirror's drip) was set between the question and the answer."""
+    cfg = env.data()
+    cfg["directions"][0]["past_mode"] = {"full_history": True}
+    env.live.config_path.write_text(yaml.safe_dump(cfg, allow_unicode=True), encoding="utf-8")
+    env.fake.journal = ""
+    _open_card(env)
+    env.press("⏪ Старые посты")
+    env.press("▶️ Начать")
+    assert "будет приостановлено" in env.last_text()
+    cfg["directions"][0]["past_mode"]["drip"] = {"posts": 5, "minutes": 45}
+    env.live.config_path.write_text(yaml.safe_dump(cfg, allow_unicode=True), encoding="utf-8")
+    env.press("✅ Да")
+    assert env.session.of(AnswerCallbackQuery)[-1].text == texts.STALE_BUTTON
+    assert not any(env.live.past_unit in c for c in env.fake.calls if "start" in c)
+
+
 def test_a_pace_set_for_all_isnt_a_directions_own(env):
     """Regression: 🐢 Темп (and ⏱ the pause) is written into every direction —
     each was marked ✳️ «свои настройки в файле»."""

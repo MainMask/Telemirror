@@ -115,7 +115,7 @@ async def can_start(callback: CallbackQuery, sysd: Systemd, runtime: Runtime, pr
 
 
 async def ask_start(callback: CallbackQuery, state: FSMContext, sysd: Systemd, project: Project, unit: str,
-                    question: str, back: NavCB, *, always: bool = False, kind: str = "unit_start",
+                    question: str, back: NavCB, *, kind: str, always: bool = False,
                     yes: str = YES, **action) -> bool:
     """Ask first (a ``kind`` confirmation) when the start stops something on
     the session, or ``always``; True: nothing to ask — start now."""
@@ -162,13 +162,6 @@ async def ask_stop(callback: CallbackQuery, state: FSMContext, sysd: Systemd, pr
     verb = "🔁 Перезапустить" if restart else "⏹ Остановить"
     await ask_confirm(callback, state, f"{head(verb)} «{esc(unit_label(project, unit))}»?\n\n{what}",
                       "unit_restart" if restart else "unit_stop", back, p=project.key, unit=unit)
-
-
-@confirmed("unit_start")
-async def do_start(callback: CallbackQuery, action: dict, state: FSMContext, project: Project, deps: dict,
-                   **_) -> None:
-    if await launch(callback, deps["sysd"], deps["runtime"], project, action["unit"]):
-        await open_screen(NavCB.unpack(action["back"]), message_of(callback), True, deps, note=STARTING)
 
 
 @confirmed("unit_stop")

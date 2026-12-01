@@ -58,6 +58,10 @@ _TG_MSG_LINK_RE = re.compile(
     r"(?:c/(\d+)|([a-zA-Z][a-zA-Z0-9_]*))/(?:\d+/)?(\d+)(?:[?#][^\s]*)?$",
     re.IGNORECASE,
 )
+# `__resolve_tg_link_mirrors`' answer after a transient failure to resolve a
+# username: no mirror known (the fallback link) for now only — told apart by
+# identity from a post that has no mirror. Never mutated.
+LINK_UNRESOLVED: Dict[Tuple[int, Optional[int]], MirrorMessage] = {}
 
 # Same order of magnitude as past_mode._FLOOD_RETRY_LIMIT. Safe to retry this many
 # times only because the media itself is tracked in the DB *before* this loop runs
@@ -489,7 +493,7 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
                         f"[Link rewrite]: couldn't resolve @{username}, fallback "
                         f"link used: {type(e).__name__}: {e}"
                     )
-                    return {}
+                    return LINK_UNRESOLVED
                 # The username doesn't exist (typically a deleted/renamed
                 # channel; Telethon's get_entity reports "not occupied" as a
                 # ValueError). Leave the link untouched, like one to a channel
@@ -508,14 +512,14 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
                     f"[Link rewrite]: flood-wait resolving @{username} ({e}); "
                     "fallback link used"
                 )
-                return {}
+                return LINK_UNRESOLVED
             except Exception as e:
                 # Transient too (network/server error): same as flood-wait.
                 self._logger.debug(
                     f"[Link rewrite]: couldn't resolve @{username}, fallback link "
                     f"used: {type(e).__name__}: {e}"
                 )
-                return {}
+                return LINK_UNRESOLVED
 
         # Find configured targets for the referenced source channel
         target_map = self._chat_mapping.get(referenced_channel_id, {})
@@ -1439,6 +1443,14 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
                     f"the source won't reach it)"
                 )
                 return
+            if None in sent:
+                # A forward of an album whose items were partly deleted at the
+                # source meanwhile: `None` in their places, the rest still in order.
+                self._logger.warning(
+                    f"[New album]: send to chat#{outgoing_chat} delivered "
+                    f"{len(sent) - sent.count(None)} of {len(idxs)} item(s) — "
+                    f"the rest are gone at the source"
+                )
             source_media_by_id = {m.id: m.media for m in album}
             await record([
                 MirrorMessage(
@@ -1451,6 +1463,7 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
                     source_media_id=source_media_id(source_media_by_id.get(idxs[message_index])),
                 )
                 for message_index, sent_message in enumerate(sent)
+                if sent_message is not None
             ])
 
         def apply_fresh_media(fresh: List[types.TypeMessageMedia]) -> None:

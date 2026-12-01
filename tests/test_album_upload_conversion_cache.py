@@ -14,6 +14,7 @@ class _Client:
     def __init__(self, expire_once=False):
         self.uploads = 0
         self.expire_once = expire_once
+        self.error = errors.FileReferenceExpiredError
 
     async def get_input_entity(self, entity):
         return types.InputPeerChannel(entity, 0)
@@ -32,7 +33,7 @@ class _Client:
                                   date=None, sizes=[], dc_id=1))
         if self.expire_once:
             self.expire_once = False
-            raise errors.FileReferenceExpiredError(request)
+            raise self.error(request)
         return object()
 
 
@@ -61,3 +62,28 @@ def test_an_expired_reference_drops_the_conversion():
         asyncio.run(sending._send_album(client, 2, files, caption=["", ""], formatting_entities=[[], []]))
     asyncio.run(sending._send_album(client, 2, files, caption=["", ""], formatting_entities=[[], []]))
     assert client.uploads == 4
+
+
+def test_an_expired_album_item_is_a_file_reference_expired_error():
+    """SendMultiMedia names the stale item (FILE_REFERENCE_<n>_EXPIRED), which
+    Telethon leaves a plain BadRequestError: the conversion is dropped all the
+    same, and the callers' refetch-and-retry gets FileReferenceExpiredError."""
+    client, files = _Client(), _album()
+    asyncio.run(sending._send_album(client, 1, files, caption=["", ""], formatting_entities=[[], []]))
+    client.expire_once = True
+    client.error = lambda request: errors.BadRequestError(request, "FILE_REFERENCE_1_EXPIRED")
+    with pytest.raises(errors.FileReferenceExpiredError):
+        asyncio.run(sending._send_album(client, 2, files, caption=["", ""], formatting_entities=[[], []]))
+    asyncio.run(sending._send_album(client, 2, files, caption=["", ""], formatting_entities=[[], []]))
+    assert client.uploads == 4
+
+
+def test_another_bad_request_keeps_the_conversion():
+    client, files = _Client(), _album()
+    asyncio.run(sending._send_album(client, 1, files, caption=["", ""], formatting_entities=[[], []]))
+    client.expire_once = True
+    client.error = lambda request: errors.BadRequestError(request, "MEDIA_INVALID")
+    with pytest.raises(errors.BadRequestError) as caught:
+        asyncio.run(sending._send_album(client, 2, files, caption=["", ""], formatting_entities=[[], []]))
+    assert not isinstance(caught.value, errors.FileReferenceExpiredError)
+    assert client.uploads == 2

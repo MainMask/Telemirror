@@ -8,6 +8,8 @@ route each message to the right topic.
 import types as _t
 
 import pytest
+from telethon.errors import ChannelPrivateError
+from telethon.tl import types
 
 from telemirror.directions import DirectionConfig
 from telemirror.tasks import clear_channels
@@ -51,6 +53,7 @@ class _FakeClient:
         self._messages = messages
         self.iter_calls = 0
         self.deleted: list = []
+        self.private = False  # access lost: every delete refused
 
     def is_connected(self):
         return True
@@ -68,7 +71,10 @@ class _FakeClient:
         return _gen()
 
     async def delete_messages(self, channel_id, ids):
+        if self.private:
+            raise ChannelPrivateError(None)
         self.deleted.extend(ids)
+        return [types.messages.AffectedMessages(pts=1, pts_count=len(ids))]
 
 
 @pytest.fixture(autouse=True)
@@ -94,6 +100,17 @@ def test_purge_sweeps_history_once_and_routes_by_topic():
     assert client.iter_calls == 1  # one pass for both topics, not one per topic
     assert sorted(client.deleted) == [2, 3, 4]  # topics 7 and 9 only
     assert deleted_count == 3
+
+
+def test_purge_without_access_fails_rather_than_counting():
+    """Regression: a delete refused for lost access counted as done — the
+    channel was then reset in the DB as cleared while its posts stayed."""
+    import logging
+
+    client = _FakeClient([_msg(2, 7)])
+    client.private = True
+    with pytest.raises(RuntimeError, match="no access"):
+        run(clear_channels.purge(client, -100, {7}, False, logging.getLogger("t")))
 
 
 def test_run_only_resets_db_state_for_successfully_cleared_channels(monkeypatch):
@@ -171,6 +188,41 @@ def test_reset_db_state_resets_broadcast_sync_only_for_broadcast_targets(
 
     remaining = run(db.get_broadcast_sync(bc))
     assert remaining == ({} if expect_reset else {1: None, 2: 1700000000})
+
+
+def test_reset_db_state_forgets_the_cleared_channels_dedup_memory(monkeypatch):
+    """Their copies are gone: a post remembered there (dedup_hours) mustn't be
+    skipped as a repeat any more — another project's memory there stays."""
+    import logging
+    import time
+
+    from telemirror.storage import InMemoryDatabase
+
+    src, other_src, cleared, kept = -1001, -1005, -9001, -9002
+    monkeypatch.setattr(clear_channels, "CHAT_MAPPING", {src: {cleared: [_cfg()], kept: [_cfg()]}})
+    monkeypatch.setattr(clear_channels, "BROADCAST_CHANNEL", None)
+    monkeypatch.setattr(clear_channels, "DB_URL", "postgres://test")
+    db = run(InMemoryDatabase())
+    now = int(time.time())
+    for target, source in ((cleared, src), (kept, src), (cleared, other_src)):
+        run(db.remember_fingerprint(target, None, f"fp{source}", source, [1], now))
+
+    async def fake_open(**kw):
+        return db
+
+    class _FakePostgres:
+        def __new__(cls, **kw):
+            return fake_open(**kw)
+
+    monkeypatch.setattr(clear_channels, "PostgresDatabase", _FakePostgres)
+    run(clear_channels._reset_db_state({cleared: {None}}, False, logging.getLogger("t")))
+
+    def seen(target, source):
+        return run(db.seen_fingerprint(target, None, f"fp{source}", now - 60, -1, [99]))
+
+    assert not seen(cleared, src)  # this project's memory there is gone
+    assert seen(kept, src)
+    assert seen(cleared, other_src)  # another project's stays
 
 
 @pytest.mark.parametrize("assume_yes, answer, purged", [(True, None, True), (False, "n", False)])

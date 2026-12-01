@@ -11,7 +11,7 @@ from bot import configedit as ce
 from bot import configparse as cp
 from bot import configstore as cs
 from bot import filtercatalog as fc
-from bot import settings
+from bot import settings, texts
 from telemirror.misc.jsession import TDESKTOP_APP, save_jsession
 from telemirror.projects import Project
 from tests.conftest import run
@@ -208,6 +208,18 @@ def test_a_broken_file_is_refused_not_crashed_on(tmp_path):
     assert project.config_path.read_text(encoding="utf-8") == "directions: [\n"
 
 
+def test_a_file_only_ruamel_reads_is_refused_not_crashed_on(tmp_path):
+    """Regression: a tag PyYAML's safe loader refuses (ruamel keeps it) escaped
+    the round-trip check as a raw error — the ⏳ message stayed, no ⬅️."""
+    project = _project(tmp_path, PYYAML_STYLE)
+    text = "directions: !!python/tuple [1, 2]\n"
+    project.config_path.write_text(text, encoding="utf-8")
+    with pytest.raises(cp.ConfigError) as e:
+        run(_store().update(project, lambda d: ce.toggle_global(d, "mode")))
+    assert e.value.code == "broken"
+    assert project.config_path.read_text(encoding="utf-8") == text
+
+
 def test_fingerprint_is_stable_and_content_sensitive():
     a = {"from": [-1001], "to": [-1002], "filters": [{"SkipWithKeywordsFilter": {"keywords": {"b", "a"}}}]}
     b = {"from": [-1001], "to": [-1002], "filters": [{"SkipWithKeywordsFilter": {"keywords": {"a", "b"}}}]}
@@ -342,6 +354,19 @@ def test_filter_items_add_remove_keep_types(tmp_path):
     run(_store().update(project, lambda d: removed.append(ce.remove_filter_item(d, -1, 0, ce.fingerprint(entry), "keywords", n))))
     assert removed == ["123"]
     assert "123" not in yaml.safe_load(project.config_path.read_text(encoding="utf-8"))["filters"][0]["SkipWithKeywordsFilter"]["keywords"]
+
+
+def test_a_filters_last_required_value_isnt_removed(tmp_path):
+    """Regression: removing it left an empty set the mirror's check refuses —
+    shown as a raw «invalid» error instead of what to do."""
+    project = _project(tmp_path, WITH_FILTERS)
+    run(_store().update(project, lambda d: ce.add_filter(d, -1, "", "AllowWithKeywordsFilter", ["sale"])))
+    n = [ce.filter_name(f) for f in ce.filters_of(cs.load(project).data, -1)].index("AllowWithKeywordsFilter")
+    entry = ce.filters_of(cs.load(project).data, -1)[n]
+    with pytest.raises(cp.ConfigError) as e:
+        run(_store().update(project, lambda d: ce.remove_filter_item(d, -1, n, ce.fingerprint(entry), "keywords", 0)))
+    assert e.value.code == "no_items" and "no_items" in texts.CONFIG_ERRORS
+    assert _loaded(project)["filters"][n]["AllowWithKeywordsFilter"]["keywords"] == {"sale"}
 
 
 def test_direction_filter_list_items(tmp_path):
@@ -504,8 +529,9 @@ def test_item_parsers():
     for kind, raw in (("map", "no arrow"), ("map", " => x"), ("ids", "abc")):
         with pytest.raises(cp.ConfigError):
             cp.parse_items(kind, raw)
-    with pytest.raises(cp.ConfigError):
-        cp.parse_number("x")
+    for raw in ("x", "nan", "inf", "-inf"):
+        with pytest.raises(cp.ConfigError):
+            cp.parse_number(raw)
 
 
 # ── a direction's link, the replay's pause ──────────────────────────────────

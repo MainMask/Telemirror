@@ -44,6 +44,15 @@ def test_keys_and_ports_are_unique(pdir):
     assert b.port == a.port + 1
 
 
+def test_a_broken_project_keeps_its_folder(pdir):
+    a = projects.create_project("Новости", "📰", "s.jsession")
+    a.config_path.write_text("directions: [old]\n", encoding="utf-8")
+    (pdir / "projects" / "novosti" / "project.yml").write_text("name: [broken", encoding="utf-8")
+    b = projects.create_project("Новости", "📰", "s.jsession")
+    assert b.key == "novosti-2"
+    assert a.config_path.read_text(encoding="utf-8") == "directions: [old]\n"
+
+
 def test_key_fallback_and_length(pdir):
     assert projects.make_key("🔥🔥", set()) == "project"
     assert len(projects.make_key("очень длинное название проекта", set())) <= projects.KEY_MAX

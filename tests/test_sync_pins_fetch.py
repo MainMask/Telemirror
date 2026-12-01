@@ -3,6 +3,7 @@ a real InMemoryDatabase."""
 
 import logging
 
+from telethon import errors
 from telethon.tl import types
 
 from telemirror.tasks import sync_pins as sp
@@ -26,6 +27,8 @@ class FakeClient:
         self._whole = whole or {}            # peer -> [Message]
         self._per_topic = per_topic or {}    # (peer, top_msg_id) -> [Message]
         self.pin_calls = []                  # (peer, id, unpin, silent)
+        self.gone: set = set()               # ids deleted at the recipient
+        self.no_access: set = set()          # peers the account can't read
 
     def is_connected(self):
         return True
@@ -43,6 +46,8 @@ class FakeClient:
         return cid
 
     async def get_messages(self, peer, filter=None, limit=None):
+        if peer in self.no_access:
+            raise errors.ChannelPrivateError(None)
         return list(self._whole.get(peer, []))
 
     async def __call__(self, request):
@@ -56,7 +61,9 @@ class FakeClient:
             self.pin_calls.append(
                 (request.peer, request.id, request.unpin, request.silent)
             )
-            return None
+            if request.id in self.gone:
+                raise errors.MessageIdInvalidError(request)
+            return types.UpdatesTooLong()  # an Updates, as Telegram answers
         raise AssertionError(f"unexpected request {name}")
 
 
@@ -160,3 +167,24 @@ def test_sync_pair_no_bindings_warns_and_skips(monkeypatch):
     client = FakeClient(whole={DONOR: [_msg(9)], RECIP: []})
     s = _sync(client, db)
     assert client.pin_calls == [] and s.desired == 0
+
+
+def test_sync_pair_an_unreadable_donor_unpins_nothing(monkeypatch):
+    """No access to the donor isn't «it has no pins»: even with --allow-clear
+    the recipient's pins stay."""
+    _no_sleep(monkeypatch)
+    db = _seed_db([(5, 905)])
+    client = FakeClient(whole={DONOR: [_msg(5)], RECIP: [_msg(905, RECIP)]})
+    client.no_access.add(DONOR)
+    s = _sync(client, db, allow_clear=True)
+    assert client.pin_calls == [] and s.unpinned == 0
+
+
+def test_sync_pair_counts_only_the_pins_made(monkeypatch):
+    _no_sleep(monkeypatch)
+    db = _seed_db([(5, 905), (9, 909)])
+    client = FakeClient(whole={DONOR: [_msg(9), _msg(5)], RECIP: []})
+    client.gone.add(909)
+    s = _sync(client, db)
+    assert [c[1] for c in client.pin_calls] == [905, 909]
+    assert s.pinned == 1

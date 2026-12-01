@@ -698,6 +698,14 @@ class AllowWithKeywordsFilter(SkipWithKeywordsFilter):
             message,
         )
 
+    async def _process_album(
+        self, album: EventAlbumMessage, event_type: Type[EventLike]
+    ) -> FilterResult[EventAlbumMessage]:
+        """An album's caption is on one item, the rest have no text: it passes
+        when any item has a keyword (not only when every one does)."""
+        found = any(self._lookup_regex.search(m.message or "") for m in album)
+        return FilterResult(FilterAction.CONTINUE if found else FilterAction.DISCARD, album)
+
 
 class SkipWithUrlFilter(MessageFilter):
     """Skip message if it contains a URL matching the blacklist.

@@ -207,7 +207,10 @@ def _next_port(existing: List[Project]) -> int:
 
 def create_project(name: str, icon: str, session: str, config: Optional[str] = None) -> Project:
     existing = list_projects()
-    key = make_key(name, {p.key for p in existing})
+    # Every folder, not only the projects that load: a broken project.yml's
+    # (skipped by list_projects) must not be taken over with its config.
+    taken = {d.name for d in PROJECTS_DIR.iterdir() if d.is_dir()} if PROJECTS_DIR.is_dir() else set()
+    key = make_key(name, taken)
     port = _next_port(existing)
     project = Project(
         key=key, name=name, icon=icon, session=session,

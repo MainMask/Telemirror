@@ -130,23 +130,44 @@ def _card(project: Project, cb: ActCB) -> NavCB:
     return NavCB(s="card", p=project.key, pg=cb.pg)
 
 
-@on_action(router, "start")
-async def on_start(callback: CallbackQuery, callback_data: ActCB, project: Project, state: FSMContext,
-                   sysd: Systemd, runtime: Runtime, deps: dict) -> None:
+async def _startable(callback: CallbackQuery, sysd: Systemd, runtime: Runtime, project: Project) -> bool:
+    """False after saying why the mirror can't start now (asked again at «Да»:
+    the config may have changed since the question)."""
     if not await _units.can_start(callback, sysd, runtime, project, project.live_unit):
-        return
+        return False
     info = status.project_info(project)
     if info.missing:  # telemirror.config refuses to start without it
         await stale_tap(callback, texts.CONFIG_MISSING)
-        return
+        return False
     if info.readable and not info.directions:
         await stale_tap(callback, f"⛔ В проекте нет направлений. Добавьте: {registry.menu_path('dir_add')}.")
+        return False
+    return True
+
+
+async def _start(callback: CallbackQuery, sysd: Systemd, runtime: Runtime, project: Project, back: NavCB,
+                 deps: dict) -> None:
+    if await _units.launch(callback, sysd, runtime, project, project.live_unit):
+        await open_screen(back, message_of(callback), True, deps, note=_units.STARTING)
+
+
+@on_action(router, "start")
+async def on_start(callback: CallbackQuery, callback_data: ActCB, project: Project, state: FSMContext,
+                   sysd: Systemd, runtime: Runtime, deps: dict) -> None:
+    if not await _startable(callback, sysd, runtime, project):
         return
     back = _card(project, callback_data)
     if await _units.ask_start(callback, state, sysd, project, project.live_unit,
-                              f"{head(title('start'))} {esc(project_label(project))}?", back) \
-            and await _units.launch(callback, sysd, runtime, project, project.live_unit):
-        await open_screen(back, message_of(callback), True, deps, note=_units.STARTING)
+                              f"{head(title('start'))} {esc(project_label(project))}?", back,
+                              kind="live_start"):
+        await _start(callback, sysd, runtime, project, back, deps)
+
+
+@confirmed("live_start")
+async def do_start(callback: CallbackQuery, action: dict, project: Project, sysd: Systemd, runtime: Runtime,
+                   deps: dict, **_) -> None:
+    if await _startable(callback, sysd, runtime, project):
+        await _start(callback, sysd, runtime, project, NavCB.unpack(action["back"]), deps)
 
 
 @on_action(router, "stop", "restart")

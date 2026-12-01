@@ -873,3 +873,11 @@ def test_spent_retries_looking_up_the_bound_are_waited_out(monkeypatch, error, c
     run(past_mode.drip_history(Client([]), run(InMemoryDatabase()), _LOG))
     assert bool(replayed) is copied
     assert (past_mode._TRANSIENT_RETRY_WAIT in waits) is copied
+
+
+def test_drip_numbers_beyond_a_float():
+    """An int too big for a float is still a whole number (no OverflowError);
+    a NaN is refused like any bad value."""
+    assert build_past_mode({"last_n": 10, "drip": {"posts": 10**400, "minutes": 5}}).drip_interval >= 0
+    with pytest.raises(ValueError, match="minutes must be a number"):
+        build_past_mode({"last_n": 10, "drip": {"posts": 1, "minutes": float("nan")}})

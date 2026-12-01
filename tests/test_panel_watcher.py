@@ -255,3 +255,60 @@ def test_a_run_stopped_from_outside_is_not_reported_as_finished(pair):
         "⏹ 🅰️ Альфа · инструмент: прервано, не закончив работу.",
         "⏹ 🅰️ Альфа · копирование истории: прервано, не закончив работу.",
     ]
+
+
+def test_a_start_during_due_keeps_its_pause(pair):
+    """Regression: due() read the file, waited on systemctl, then wrote its copy
+    back — a pause start() saved meanwhile was lost, its mirror never back."""
+    import asyncio
+    import contextlib
+
+    a, b = pair
+    c = projects.create_project("Гамма", "🇬", "sessions/two.jsession")
+    d = projects.create_project("Дельта", "🇩", "sessions/two.jsession")
+
+    gate: list = []
+
+    class Slow(FakeSystemd):
+        async def __call__(self, argv):
+            if gate and argv[:2] == ["systemctl", "show"] and a.past_unit in argv:
+                # due()'s question is slow: answered once C's replay is started
+                # (or after a while — with the lock, that start waits for due)
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(gate[0].wait(), 0.2)
+            if gate and argv[-1] == c.past_unit and "start" in argv:
+                gate[0].set()
+            return await super().__call__(argv)
+
+    fake = Slow({b.live_unit: "active", d.live_unit: "active"})
+    sysd = Systemd(runner=fake)
+    run(turns.start(sysd, Runtime(), a, a.past_unit))  # B paused for A's replay
+    fake.states[a.past_unit] = "active"
+
+    async def both():
+        gate.append(asyncio.Event())
+        await asyncio.gather(turns.due(sysd), turns.start(sysd, Runtime(), c, c.past_unit))
+
+    run(both())
+    assert sorted(e["after"] for e in turns.load()) == sorted([a.past_unit, c.past_unit])
+
+
+def test_a_start_is_refused_while_systemctl_cant_say_whats_running(pair):
+    """Regression: a failed `systemctl show` read as «nothing runs» — the start
+    went ahead beside the mirror on the same session (it then died on the
+    session lock) and nothing was paused or remembered."""
+    from bot.systemd import SystemdError
+
+    a, b = pair
+
+    class Broken(FakeSystemd):
+        async def __call__(self, argv):
+            if argv[:2] == ["systemctl", "show"]:
+                self.calls.append(list(argv))
+                return 1, "Failed to connect to bus"
+            return await super().__call__(argv)
+
+    fake = Broken({b.live_unit: "active"})
+    with pytest.raises(SystemdError):
+        run(turns.start(Systemd(runner=fake), Runtime(), a, a.past_unit))
+    assert not any(c[:3] == ["systemctl", "--no-block", "start"] for c in fake.calls)

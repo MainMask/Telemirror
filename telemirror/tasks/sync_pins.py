@@ -187,9 +187,10 @@ async def fetch_pinned(
     max_pins: int,
     thorough: bool,
     logger: logging.Logger,
-) -> List["types.Message"]:
+) -> Optional[List["types.Message"]]:
     """A peer's pinned messages: a general pass over the whole chat + (with
-    --thorough) a targeted pass per topic. Merged by id.
+    --thorough) a targeted pass per topic. Merged by id. None: no access — not
+    the same as no pins (``--allow-clear`` would unpin everything for it).
     """
     by_id: Dict[int, "types.Message"] = {}
 
@@ -201,7 +202,7 @@ async def fetch_pinned(
     )
     if whole is None:
         logger.warning(f"[{peer}] no access to pins, skipping")
-        return []
+        return None
     for m in whole:
         by_id[m.id] = m
 
@@ -270,6 +271,8 @@ async def sync_pair(
     donor_pins = await fetch_pinned(
         client, pair.donor_id, pair.from_topics or None, max_pins, thorough, logger
     )
+    if donor_pins is None:
+        return summary
     desired, skipped = resolve_desired_pins(donor_pins, pin_map, logger, label)
     summary.desired = len(desired)
     summary.skipped_no_binding = skipped
@@ -277,6 +280,8 @@ async def sync_pair(
     current_pins = await fetch_pinned(
         client, pair.recipient_id, pair.to_topics or None, max_pins, thorough, logger
     )
+    if current_pins is None:
+        return summary
     current_ids = {m.id for m in current_pins}
     summary.already_pinned = len(set(desired) & current_ids)
 
@@ -284,12 +289,16 @@ async def sync_pair(
         desired, current_ids, managed_ids, reconcile=reconcile, allow_clear=allow_clear
     )
 
-    if not dry_run:
+    if dry_run:
+        summary.pinned = len(plan.to_pin)
+        summary.unpinned = len(plan.to_unpin)
+    else:
         # Pin in ascending mirror_id order (oldest → newest). On a clean first
         # run this puts the donor's newest pin on top; on a re-run with
         # existing pins, the exact order isn't reproduced.
+        # Counted only when done: None — skipped (the message is gone, no access).
         for mid in plan.to_pin:
-            await safe_call(
+            done = await safe_call(
                 client,
                 lambda m=mid: client(
                     UpdatePinnedMessageRequest(
@@ -298,8 +307,10 @@ async def sync_pair(
                 ),
                 skip_errors=(errors.MessageIdInvalidError,),
             )
+            if done is not None:
+                summary.pinned += 1
         for mid in plan.to_unpin:
-            await safe_call(
+            done = await safe_call(
                 client,
                 lambda m=mid: client(
                     UpdatePinnedMessageRequest(
@@ -308,9 +319,9 @@ async def sync_pair(
                 ),
                 skip_errors=(errors.MessageIdInvalidError,),
             )
+            if done is not None:
+                summary.unpinned += 1
 
-    summary.pinned = len(plan.to_pin)
-    summary.unpinned = len(plan.to_unpin)
     suffix = " (dry-run)" if dry_run else ""
     logger.info(
         f"[{label}] desired={summary.desired} already={summary.already_pinned} "

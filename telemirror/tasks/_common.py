@@ -6,7 +6,7 @@ import argparse
 import asyncio
 import contextlib
 import logging
-from typing import Awaitable, Callable
+from typing import Any, Callable, Coroutine
 
 from telethon.errors import ChannelPrivateError
 from telethon.tl.functions.messages import GetForumTopicsRequest
@@ -18,7 +18,7 @@ from telemirror.misc.telegram_client import FLOOD_ERRORS
 def run_task(
     name: str,
     description: str,
-    run: Callable[[logging.Logger, bool, bool], Awaitable[None]],
+    run: Callable[[logging.Logger, bool, bool], Coroutine[Any, Any, None]],
     log_level: str,
     dry_run_help: str = "Only show the plan, without making real changes",
 ) -> None:

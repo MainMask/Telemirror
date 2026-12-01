@@ -69,7 +69,8 @@ def check_chat(chat_id: int, roles: Set[str], entity) -> dict:
     row["title"] = utils.get_display_name(entity)
     if roles & set(POST_ROLES) and not can_post(entity):
         row.update(ok=False, reason="cannot_post")
-    if "source" in roles and getattr(entity, "noforwards", False):
+    # the broadcast channel's posts are copied like a source's
+    if roles & {"source", "broadcast"} and getattr(entity, "noforwards", False):
         row["note"] = "noforwards"
     return row
 

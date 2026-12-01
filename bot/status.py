@@ -41,18 +41,22 @@ async def unit_states(sysd: Systemd, units: Sequence[str]) -> list[Optional[Unit
         return [None] * len(units)
 
 
-async def running_units(sysd: Systemd, project: Project) -> list:
-    """The project's units that are running now."""
+async def running_units(sysd: Systemd, project: Project, strict: bool = False) -> list:
+    """The project's units that are running now. ``strict``: SystemdError when
+    systemctl didn't say (an unknown state isn't a stopped one)."""
     states = await unit_states(sysd, project.units)
+    if strict and sysd.available and None in states:
+        raise SystemdError("systemctl didn't say which units are running")
     return [unit for unit, st in zip(project.units, states, strict=True) if st is not None and st.running]
 
 
-async def session_holders(sysd: Systemd, project: Project, besides: str = "") -> list:
+async def session_holders(sysd: Systemd, project: Project, besides: str = "", strict: bool = False) -> list:
     """(project, unit) running on this project's session — its own units and
-    those of the projects sharing the session file — except ``besides``."""
+    those of the projects sharing the session file — except ``besides``.
+    ``strict``: see `running_units` (a start must know what to stop first)."""
     out = []
     for other in sessions.users_of(project.session):
-        out += [(other, unit) for unit in await running_units(sysd, other) if unit != besides]
+        out += [(other, unit) for unit in await running_units(sysd, other, strict) if unit != besides]
     return out
 
 

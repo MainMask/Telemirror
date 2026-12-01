@@ -48,3 +48,5 @@ def test_check_chat_reasons_and_notes(monkeypatch):
     assert (row["ok"], row["reason"], row["title"]) == (False, "cannot_post", "Mirror")
     row = check_access.check_chat(-3, {"source"}, _chat(broadcast=True, noforwards=True))
     assert row["ok"] and row["note"] == "noforwards"  # a source is only read
+    # the broadcast channel's posts are copied too
+    assert check_access.check_chat(-4, {"broadcast"}, _chat(broadcast=True, noforwards=True))["note"] == "noforwards"

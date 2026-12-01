@@ -8,6 +8,7 @@ registers a view (``@view(id)``); the rest are shown as the registry has them.
 Text is HTML; anything from outside goes through ``texts.esc``.
 """
 
+import re
 from itertools import groupby
 from typing import Awaitable, Callable, Optional, Sequence
 
@@ -20,6 +21,7 @@ from bot.texts import esc, head
 from telemirror.projects import Project
 
 MAX_TEXT = 4096
+_TAG = re.compile(r"<(/?)([a-z]+)[^>]*>")
 
 View = Callable[..., Awaitable[None]]  # (message, edit, nav, *, project, note, **deps)
 VIEWS: dict = {}
@@ -50,10 +52,19 @@ def _line(label: str, hint: str) -> str:
 
 def fit(text: str) -> str:
     """Last-resort guard (screens are built to stay far below): whole lines only,
-    a cut one could split an HTML tag."""
+    a cut one could split an HTML tag — and the tags the cut leaves open (a
+    folded ``<blockquote>``, a journal's ``<pre>``: several lines each) closed,
+    or Telegram refuses the message."""
     if len(text) <= MAX_TEXT:
         return text
-    return text[: MAX_TEXT - 2].rsplit("\n", 1)[0] + "\n…"
+    kept = text[: MAX_TEXT - 100].rsplit("\n", 1)[0] + "\n…"  # room for the closing tags
+    still_open: list = []
+    for closing, name in _TAG.findall(kept):
+        if not closing:
+            still_open.append(name)
+        elif still_open and still_open[-1] == name:
+            still_open.pop()
+    return kept + "".join(f"</{name}>" for name in reversed(still_open))
 
 
 def screen_text(

@@ -10,6 +10,7 @@ alerts when systemd's restart counter climbs fast, or the unit is stuck.
 
 import json
 import logging
+import subprocess
 import sys
 from pathlib import Path
 
@@ -43,7 +44,16 @@ def _save_state(state: dict) -> None:
 
 
 def _check_unit(unit: str, prev: dict) -> tuple:
-    props = _show(unit, "NRestarts", "ActiveState")
+    try:
+        props = _show(unit, "NRestarts", "ActiveState")
+    except (subprocess.TimeoutExpired, OSError) as e:
+        logger.warning("%s: systemctl show failed (%s) — not checked this round", unit, e)
+        return [], prev
+    if not props.get("ActiveState"):
+        # systemctl answered nothing (it failed, e.g. no D-Bus): not a state of
+        # the unit — no alert, and the saved one stays for the next round.
+        logger.warning("%s: systemctl show gave no state — not checked this round", unit)
+        return [], prev
     try:
         nrestarts = int(props.get("NRestarts") or 0)
     except ValueError:

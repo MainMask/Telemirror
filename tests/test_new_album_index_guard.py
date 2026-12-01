@@ -78,3 +78,31 @@ def test_matching_count_tracks_with_correct_mapping(monkeypatch):
 
     assert [m.mirror_id for m in run(db.get_messages(1, SOURCE))] == [901]
     assert [m.mirror_id for m in run(db.get_messages(2, SOURCE))] == [902]
+
+
+def test_forward_with_a_deleted_item_tracks_the_rest(monkeypatch):
+    """A forward of an album partly deleted at the source meanwhile gives
+    `None` in the deleted items' places: the rest are tracked, the fan-out
+    goes on to the next target."""
+    other = -1002000000002
+    db = run(InMemoryDatabase())
+    forward = DirectionConfig(
+        disable_delete=False, disable_edit=False, filters=EmptyMessageFilter(), mode="forward"
+    )
+    proc = EventProcessor(
+        chat_mapping={SOURCE: {TARGET: [forward], other: [forward]}},
+        database=db,
+        client=object(),
+        logger=logging.getLogger("test.albumguard"),
+    )
+
+    async def fake_forward(client, entity, messages, **kw):
+        base = 900 if entity == TARGET else 950
+        return [None, types.Message(id=base + 2, peer_id=types.PeerChannel(1), message="")]
+
+    monkeypatch.setattr(mirroring, "forward_messages", fake_forward)
+
+    run(proc.new_album(SOURCE, _album(), "link"))
+
+    assert run(db.get_messages(1, SOURCE)) == []
+    assert sorted(m.mirror_id for m in run(db.get_messages(2, SOURCE))) == [902, 952]

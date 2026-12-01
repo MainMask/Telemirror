@@ -3,6 +3,7 @@ Adds repling in topics
 """
 
 import itertools
+import re
 import typing
 import warnings
 
@@ -16,6 +17,8 @@ from telemirror.misc.lrucache import LRUCache
 # when a send with them hits FileReferenceExpiredError (the fan-out's retry
 # then converts afresh).
 _uploaded_album_media: LRUCache[tuple, typing.Any] = LRUCache(capacity=64)
+# SendMultiMedia's own form of FileReferenceExpiredError: the item's index in it.
+_ALBUM_ITEM_EXPIRED = re.compile(r"FILE_REFERENCE_\d+_EXPIRED")
 
 
 async def send_message(
@@ -1055,10 +1058,17 @@ async def _send_album(
     )
     try:
         result = await client(request)
-    except errors.FileReferenceExpiredError:
+    except errors.RPCError as e:
+        stale = isinstance(e, errors.FileReferenceExpiredError)
+        if not stale and not _ALBUM_ITEM_EXPIRED.fullmatch(e.message or ""):
+            raise
         for key in used_keys:
             _uploaded_album_media.pop(key, None)
-        raise
+        if stale:
+            raise
+        # FILE_REFERENCE_<n>_EXPIRED is a plain BadRequestError in Telethon:
+        # raised as the error the callers' refetch-and-retry knows.
+        raise errors.FileReferenceExpiredError(request) from e
 
     random_ids = [m.random_id for m in media]
     return client._get_response_message(random_ids, result, entity)

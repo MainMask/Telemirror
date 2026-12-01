@@ -181,7 +181,11 @@ class ConfigStore:
             # The round-trip dump of the *untouched* document must mean the
             # same thing to PyYAML; otherwise this file uses something ruamel
             # can't rewrite faithfully — refuse instead of corrupting it.
-            if pyyaml.safe_load(_dump(y, snap.data)) != pyyaml.safe_load(snap.text):
+            try:
+                same = pyyaml.safe_load(_dump(y, snap.data)) == pyyaml.safe_load(snap.text)
+            except pyyaml.YAMLError as e:  # e.g. a tag ruamel keeps, the mirror's loader refuses
+                raise ConfigError("broken", f"{type(e).__name__}: {e}") from None
+            if not same:
                 raise ConfigError("roundtrip")
             mutate(snap.data)
             await self._write(project, snap.sha, snap.text, _dump(y, snap.data))

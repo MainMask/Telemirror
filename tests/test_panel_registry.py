@@ -64,7 +64,7 @@ def test_screens_opened_from_a_list_have_a_view():
 
 
 def test_confirmations_and_inputs_are_registered():
-    assert {"unit_start", "unit_stop", "unit_restart", "delete", "dir_del", "cfg_put", "cfg_undo", "task",
+    assert {"live_start", "rpl_start", "unit_stop", "unit_restart", "delete", "dir_del", "cfg_put", "cfg_undo", "task",
             "acc_del", "flt_del"} <= set(CONFIRMED)
     assert {"rename", "icon", "global", "dir_src", "dir_delay", "filter_items"} <= set(INPUTS)
 
@@ -120,3 +120,16 @@ def test_two_buttons_share_a_row_only_when_both_are_short():
         for row in screen_kb(screen_id, "p").inline_keyboard:
             if len(row) == 2:
                 assert max(len(b.text) for b in row) <= SHORT, (screen_id, [b.text for b in row])
+
+
+def test_a_screen_cut_to_fit_keeps_its_html_whole():
+    """Regression: the cut fell inside the folded hints (or a journal's <pre>),
+    leaving the tag open — Telegram refused the message, the tap showed nothing."""
+    from bot.screens import MAX_TEXT, fit
+
+    journal = "<pre>" + "\n".join("x" * 80 for _ in range(30)) + "</pre>"
+    hints = "<blockquote expandable>" + "\n".join("<b>a</b> — b" * 5 for _ in range(60)) + "</blockquote>"
+    text = fit(f"<b>Title</b>\n\n{journal}\n\n{hints}")
+    assert len(text) <= MAX_TEXT
+    assert text.count("<blockquote") == text.count("</blockquote>") == 1
+    assert text.count("<b>") == text.count("</b>")

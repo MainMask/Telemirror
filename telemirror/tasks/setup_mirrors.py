@@ -7,6 +7,7 @@ import re
 import sys
 from collections import defaultdict
 from pathlib import Path
+from typing import Optional
 
 import yaml
 from telethon import utils
@@ -183,15 +184,23 @@ def classify_donor(title: str) -> str:
     return "unknown"
 
 
-def find_recipient(expected: str, recipients: dict):
-    """Exact title match first; fall back to matching by name (brand + emoji stripped)."""
-    if expected in recipients:
-        return recipients[expected]
+def find_recipient(expected: str, recipients: dict, kind: Optional[str] = None):
+    """Exact title match first; fall back to matching by name (brand + emoji
+    stripped). ``kind`` (``entity_type``): only a recipient of that type — a
+    same-named one of another type is passed over."""
+    def fits(dlg) -> bool:
+        return kind is None or entity_type(dlg.entity) == kind
+
+    exact = [dlg for dlg in recipients.get(expected, []) if fits(dlg)]
+    if exact:
+        return exact[-1]  # the last one, as before
     key = name_key(expected)
     if key:
-        for title, dlg in recipients.items():
+        for title, dlgs in recipients.items():
             if name_key(title) == key:
-                return dlg
+                for dlg in dlgs:
+                    if fits(dlg):
+                        return dlg
     return None
 
 
@@ -199,7 +208,7 @@ def _pair_status(donor, recipients) -> tuple:
     """``(expected title, recipient or None, ok, note for a missing one)``."""
     expected = to_citadel(donor.title)
     dtype = entity_type(donor.entity)
-    rec = find_recipient(expected, recipients)
+    rec = find_recipient(expected, recipients, dtype) or find_recipient(expected, recipients)
     if rec and entity_type(rec.entity) == dtype:
         return expected, rec, True, ""
     found = entity_type(rec.entity) if rec else None
@@ -238,8 +247,13 @@ def report_unmatched(dialogs) -> None:
 
 
 def build_recipient_index(dialogs) -> dict:
-    """title → dialog for all "Цитадель"-named dialogs (last wins on collision)."""
-    return {d.title: d for d in dialogs if "Цитадель" in (d.title or "")}
+    """title → every "Цитадель"-named dialog with it (a channel and a
+    supergroup may share one: ``find_recipient`` picks by type)."""
+    index: dict = defaultdict(list)
+    for d in dialogs:
+        if "Цитадель" in (d.title or ""):
+            index[d.title].append(d)
+    return dict(index)
 
 
 async def get_premium_status(client) -> bool:
@@ -356,7 +370,7 @@ async def step_configure(client):
 
     for donor in donors:
         expected = to_citadel(donor.title)
-        recipient = find_recipient(expected, recipients)
+        recipient = find_recipient(expected, recipients, entity_type(donor.entity))
         if not recipient:
             print(f"SKIP '{donor.title}': recipient '{expected}' not found")
             continue
@@ -385,6 +399,9 @@ async def step_configure(client):
 
         # Topics (forum supergroups only)
         if not getattr(d_entity, "forum", False):
+            continue
+        if not getattr(r_entity, "forum", False):
+            print("  ⚠ recipient is not a forum — topics not synced")
             continue
 
         d_topics = await fetch_topics(d_entity)
@@ -656,11 +673,12 @@ async def step_build_config(client):
     live_dirs: list = []
     course_dirs: list = []
     missing = []
+    plain_groups: set = set()  # a plain supergroup's «<id>#1»: no topics, for the summary
 
     for donor in donors:
         e = donor.entity
         expected = to_citadel(donor.title)
-        rec = find_recipient(expected, recipients)
+        rec = find_recipient(expected, recipients, entity_type(donor.entity))
         kind = classify_donor(donor.title)
         bucket = live_dirs if kind == "live" else course_dirs
 
@@ -677,8 +695,14 @@ async def step_build_config(client):
 
         elif getattr(e, "megagroup", False):
             if not getattr(e, "forum", False):
+                plain_groups.add(f"{full_id(e)}#1")
                 bucket.append(_direction(f"{full_id(e)}#1", f"{full_id(r_e)}#1"))
                 print(f"OK (supergroup) [{kind}]: '{donor.title}' → '{rec.title}'")
+                continue
+
+            if not getattr(r_e, "forum", False):
+                print(f"SKIP (forum) [{kind}]: '{donor.title}' → '{rec.title}': recipient is not a forum")
+                missing.append(donor.title)
                 continue
 
             d_topics = await fetch_all_topics(client, e)
@@ -717,7 +741,8 @@ async def step_build_config(client):
 
     for label, dirs in (("live", live_dirs), ("courses", course_dirs)):
         ch = sum(1 for d in dirs if "#" not in str(d["from"][0]))
-        print(f"  {label}: {ch} channel(s) + {len(dirs) - ch} topic(s)")
+        groups = sum(1 for d in dirs if str(d["from"][0]) in plain_groups)
+        print(f"  {label}: {ch} channel(s) + {groups} supergroup(s) + {len(dirs) - ch - groups} topic(s)")
     if missing:
         print(f"Skipped {len(missing)} donor(s) without a pair: {missing}")
 
@@ -748,8 +773,13 @@ async def step_final_verify(client):
             }
         return topic_cache[chat_id]
 
-    channel_dirs = [d for d in directions if _parse_chat_topic(d["from"][0])[1] is None]
-    topic_dirs   = [d for d in directions if _parse_chat_topic(d["from"][0])[1] is not None]
+    # A plain supergroup's direction is written «<id>#1» too (step 4), but it
+    # has no topics to compare: checked by its title, like a channel's.
+    channel_dirs, topic_dirs = [], []
+    for d in directions:
+        from_id, from_tid = _parse_chat_topic(d["from"][0])
+        forum = from_tid is not None and getattr(await get_entity(from_id), "forum", False)
+        (topic_dirs if forum else channel_dirs).append(d)
     ok = 0
     fixes = []
 

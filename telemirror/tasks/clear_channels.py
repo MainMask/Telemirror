@@ -9,6 +9,7 @@ Usage:
 """
 
 import logging
+import time
 from typing import Dict, Optional, Set
 
 from telethon import TelegramClient
@@ -65,10 +66,12 @@ async def purge(
         if not batch:
             return
         if not dry_run:
-            await safe_call(
+            done = await safe_call(
                 client,
                 lambda ids=list(batch): client.delete_messages(channel_id, ids),
             )
+            if done is None:  # access lost: nothing deleted — not a cleared channel
+                raise RuntimeError(f"no access to {channel_id}, messages not deleted")
         deleted += len(batch)
         batch.clear()
 
@@ -93,10 +96,12 @@ async def _reset_db_state(
     dry_run: bool,
     logger: logging.Logger,
 ) -> None:
-    """Resets past_mode checkpoints and binding_id rows for the cleared target
-    channels — and the broadcast channel's `broadcast_sync` state when any of
-    them is a broadcast target, or the next startup sync would treat every
-    admin post as already delivered and never send it back."""
+    """Resets past_mode checkpoints, binding_id rows and the dedup memory
+    (post_fingerprint: their copies are gone, nothing there to repeat) of this
+    project's sources for the cleared target channels — and the broadcast
+    channel's `broadcast_sync` state when any of them is a broadcast target, or
+    the next startup sync would treat every admin post as already delivered and
+    never send it back."""
     pairs = [
         (src, tgt)
         for src, tgt_map in CHAT_MAPPING.items()
@@ -112,7 +117,7 @@ async def _reset_db_state(
     if dry_run:
         logger.info(
             f"(dry-run) Would reset {len(pairs)} checkpoint(s) and clear "
-            f"binding_id for {len(target_ids)} channel(s)"
+            f"binding_id and post_fingerprint for {len(target_ids)} channel(s)"
             + (f", and broadcast_sync for {bc}" if reset_broadcast else "")
         )
         return
@@ -128,6 +133,10 @@ async def _reset_db_state(
         for tgt in target_ids:
             await db.delete_bindings_for_mirror(tgt)
             logger.info(f"[binding_id] cleared: {tgt}")
+        sources = sorted({src for src, _tgt in pairs})
+        if sources:
+            await db.prune_fingerprints(int(time.time()) + 1, sources, target_ids)
+            logger.info(f"[post_fingerprint] cleared: {len(target_ids)} channel(s)")
         if reset_broadcast and bc is not None:
             # Every post is re-run through new_message on the next start; its
             # per-target dedup re-sends only to the targets cleared here.

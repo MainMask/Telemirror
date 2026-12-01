@@ -274,7 +274,9 @@ def _inpaint(image_bytes: bytes, config: WatermarkConfig) -> Optional["Image.Ima
     mask_pil = Image.fromarray(mask)
 
     try:
-        return _get_lama()(image_pil, mask_pil)
+        # SimpleLama pads its input to a multiple of 8 (mirrored edges) and gives
+        # the padded result back: cut to the photo's own size.
+        return _get_lama()(image_pil, mask_pil).crop((0, 0, image_pil.width, image_pil.height))
     except ModuleNotFoundError:
         logger.warning("LaMa unavailable (torch not installed) — skipping inpainting")
         return None

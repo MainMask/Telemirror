@@ -14,7 +14,16 @@ from bot.callbacks import ChoiceCB, NavCB
 from bot.configstore import ConfigStore
 from bot.routers import _units
 from bot.keyboards.common import choice_kb
-from bot.routers._common import ask, input_kind, message_of, on_action, project_of, stale_tap, start_form
+from bot.routers._common import (
+    ask,
+    confirmed,
+    input_kind,
+    message_of,
+    on_action,
+    project_of,
+    stale_tap,
+    start_form,
+)
 from bot.runtime import Runtime
 from bot.screens import open_screen, show, view
 from bot.states import Input, leave_form
@@ -205,24 +214,43 @@ async def on_restart(callback: CallbackQuery, project: Project, state: FSMContex
     await _units.ask_stop(callback, state, sysd, project, project.live_unit, True, _replay(project))
 
 
-@on_action(router, "rpl_start")
-async def on_start(callback: CallbackQuery, project: Project, state: FSMContext, sysd: Systemd,
-                   runtime: Runtime, deps: dict) -> None:
-    unit = project.past_unit
-    if not await _units.can_start(callback, sysd, runtime, project, unit):
-        return
+async def _startable(callback: CallbackQuery, sysd: Systemd, runtime: Runtime, project: Project) -> bool:
+    """False after saying why the history replay can't start now (asked again
+    at «Да»: a pace may have been set, or the history choice cleared, since)."""
+    if not await _units.can_start(callback, sysd, runtime, project, project.past_unit):
+        return False
     info = status.project_info(project)
     if not with_history(info):
         await stale_tap(callback, texts.config_error("no_history"))
-        return
+        return False
     if drips(info.data):  # a pace set since: the mirror copies it
         await stale_tap(callback)
+        return False
+    return True
+
+
+async def _start(callback: CallbackQuery, sysd: Systemd, runtime: Runtime, project: Project, deps: dict) -> None:
+    if await _units.launch(callback, sysd, runtime, project, project.past_unit):
+        await open_screen(_replay(project), message_of(callback), True, deps, note=_units.STARTING)
+
+
+@on_action(router, "rpl_start")
+async def on_start(callback: CallbackQuery, project: Project, state: FSMContext, sysd: Systemd,
+                   runtime: Runtime, deps: dict) -> None:
+    if not await _startable(callback, sysd, runtime, project):
         return
     question = (f"{head(registry.title('rpl_start'))} копирование истории?\n\nСкопируются старые посты "
                 f"направлений, где это выбрано. Ход виден здесь и в {registry.TASKS}.")
-    if await _units.ask_start(callback, state, sysd, project, unit, question, _replay(project)) \
-            and await _units.launch(callback, sysd, runtime, project, unit):
-        await open_screen(_replay(project), message_of(callback), True, deps, note=_units.STARTING)
+    if await _units.ask_start(callback, state, sysd, project, project.past_unit, question, _replay(project),
+                              kind="rpl_start"):
+        await _start(callback, sysd, runtime, project, deps)
+
+
+@confirmed("rpl_start")
+async def do_start(callback: CallbackQuery, action: dict, project: Project, sysd: Systemd, runtime: Runtime,
+                   deps: dict, **_) -> None:
+    if await _startable(callback, sysd, runtime, project):
+        await _start(callback, sysd, runtime, project, deps)
 
 
 @on_action(router, "rpl_stop")

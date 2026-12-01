@@ -24,7 +24,7 @@ from telemirror.account import open_account
 from telemirror.config import CHAT_MAPPING, DB_URL, LOG_LEVEL, TELEMIRROR_PROJECT
 from telemirror.directions import DirectionConfig
 from telemirror.messagefilters import FilterAction, MediaDownloadError
-from telemirror.mirroring import EventProcessor, caption_too_long
+from telemirror.mirroring import LINK_UNRESOLVED, EventProcessor, caption_too_long
 from telemirror.misc.links import private_message_link
 from telemirror.notify import BotNotifier
 from telemirror.misc.log_setup import setup_stdout_logger
@@ -700,6 +700,8 @@ async def _edit_links_pass(
                         copy_cfgs, mirror.source_topic_id, mirror.mirror_topic_id,
                         lambda c: False,
                     )
+                    # never None: copy_cfgs isn't empty and nothing is disabled
+                    assert mirror_cfg is not None
                     msg_copy = processor.copy_message(src_msg)
                     await processor._rewrite_links(
                         msg_copy, source_id, target_id, mirror_cfg.fallback_link_url,
@@ -741,10 +743,10 @@ async def _edit_links_pass(
                         (mirror, filtered.message or "", filtered.entities or [], src_msg.edit_date)
                     )
                 if pair_link_cache is not None:
-                    # An empty answer may be a transient failure to resolve
-                    # the username (a fallback link): it stays this post's
-                    # own, the next post with that URL looks it up again.
-                    for url in [u for u, v in pair_link_cache.items() if v == {}]:
+                    # A transient failure to resolve the username (a fallback
+                    # link) stays this post's own: the next post with that URL
+                    # looks it up again.
+                    for url in [u for u, v in pair_link_cache.items() if v is LINK_UNRESOLVED]:
                         del pair_link_cache[url]
 
             if not planned:

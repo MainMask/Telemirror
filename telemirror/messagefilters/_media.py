@@ -124,9 +124,20 @@ async def download_media_with_retry(message: EventMessage, **kwargs):
                     f"{link}: file_reference expired again after refresh",
                     message_id=message.id,
                 ) from e
-            fresh_media = await fetch_fresh_media(
-                message._client, message.chat_id, message.id
-            )
+            try:
+                fresh_media = await fetch_fresh_media(
+                    message._client, message.chat_id, message.id
+                )
+            except (ConnectionError, asyncio.TimeoutError, ValueError) as refetch_error:
+                # A transient failure of the refetch itself: the same contract as
+                # an exhausted download (strict mode retries the post later),
+                # not a generic error a filter would quietly fall back on.
+                if isinstance(refetch_error, ValueError) and not is_collapsed_server_error(refetch_error):
+                    raise
+                raise MediaDownloadError(
+                    f"{link}: file_reference refresh failed ({refetch_error})",
+                    message_id=message.id,
+                ) from refetch_error
             if fresh_media is None:
                 raise MediaDownloadError(
                     f"{link}: source message is gone, can't refresh file_reference",
@@ -234,7 +245,8 @@ class ReuploadCache:
         self._size = size
         self._ttl = ttl
         self._data: OrderedDict[int, tuple[float, Any]] = OrderedDict()
-        self._inflight: dict[int, "asyncio.Future"] = {}
+        # keyed by (key, strict_media_mode): see get_or_create
+        self._inflight: dict[tuple[int, bool], "asyncio.Future"] = {}
 
     def get(self, key: int) -> Optional[Any]:
         entry = self._data.get(key)
@@ -283,14 +295,21 @@ class ReuploadCache:
         Awaiting is shielded from the calling task's own cancellation: an
         awaiter being cancelled must not cancel `factory()` out from under
         any *other* concurrent awaiter of the same key. Cleanup of
-        `_inflight[key]` happens once, via a done-callback on the shared
+        `_inflight[flight]` happens once, via a done-callback on the shared
         task itself, rather than in each awaiter's own `finally` — so it
         can't race a still-waiting sibling either.
+
+        A caller under ``strict_media_mode`` (the drip, in the live mirror's
+        process, on the same filter instances) never awaits the other mode's
+        in-flight call, or the reverse: a failed download comes out of
+        ``@reupload_errors`` inside ``factory()`` raised or as its fallback by
+        the mode of whoever started it. A finished result is shared all the same.
         """
         cached = self.get(key)
         if cached is not None:
             return cached
-        inflight = self._inflight.get(key)
+        flight = (key, strict_media_mode.get())
+        inflight = self._inflight.get(flight)
         if inflight is None:
 
             async def _run() -> Any:
@@ -300,11 +319,11 @@ class ReuploadCache:
                 return result
 
             inflight = asyncio.ensure_future(_run())
-            self._inflight[key] = inflight
+            self._inflight[flight] = inflight
 
             def _cleanup(task: "asyncio.Future") -> None:
-                if self._inflight.get(key) is inflight:
-                    del self._inflight[key]
+                if self._inflight.get(flight) is inflight:
+                    del self._inflight[flight]
                 # Retrieved here: when every awaiter was cancelled, nobody else
                 # reads a failure (asyncio would log "never retrieved").
                 if not task.cancelled():

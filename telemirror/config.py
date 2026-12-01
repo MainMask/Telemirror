@@ -81,7 +81,8 @@ def _validate_number(value, key: str, context: str, minimum: float = 0, whole: b
     """A quoted ``"1"`` passed and failed only later, when the mirror used it.
     ``above``: ``minimum`` itself is refused too."""
     kinds = int if whole else (int, float)
-    if isinstance(value, bool) or not isinstance(value, kinds) or not math.isfinite(value) \
+    if isinstance(value, bool) or not isinstance(value, kinds) \
+            or (isinstance(value, float) and not math.isfinite(value)) \
             or value < minimum or (above and value == minimum):
         kind = "a whole number" if whole else "a number"
         raise ValueError(f"{context}: {key} must be {kind} {'>' if above else '≥'} {minimum}, got {value!r}")
@@ -353,6 +354,8 @@ def _check_filter_args(name: str, filter_class: type, args: dict) -> None:
     the first post."""
     params = inspect.signature(filter_class).parameters
     for arg, value in args.items():
+        if isinstance(value, float) and not math.isfinite(value):  # YAML's .nan / .inf
+            raise ValueError(f"filters: {name}.{arg} must be a finite number, got {value!r}")
         if arg in params and not _fits(params[arg].annotation, value):
             hint = params[arg].annotation
             hint = hint.__name__ if isinstance(hint, type) else str(hint).replace("typing.", "")

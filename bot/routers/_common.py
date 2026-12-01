@@ -63,7 +63,6 @@ def on_action(router: Router, *actions: str):
     writes = WRITES.intersection(actions)
 
     def register(handler):
-        guarded = handler
         if writes:
             @functools.wraps(handler)  # aiogram passes the handler's own parameters
             async def guarded(callback: CallbackQuery, *args, **kwargs):
@@ -74,6 +73,8 @@ def on_action(router: Router, *actions: str):
                                     else texts.CONFIG_BROKEN)
                     return None
                 return await handler(callback, *args, **kwargs)
+        else:
+            guarded = handler
 
         router.callback_query(ActCB.filter(F.a.in_(set(actions))))(with_project(ActCB)(guarded))
         return handler

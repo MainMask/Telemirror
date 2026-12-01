@@ -207,3 +207,15 @@ def test_an_empty_keyword_is_refused(keyword):
 def test_keywords_that_only_clash_together_are_a_value_error():
     with pytest.raises(ValueError, match="don't combine"):
         SkipWithKeywordsFilter({"r'(?P<x>a)'", "r'(?P<x>b)'"})
+
+
+def test_allow_with_keywords_passes_an_album_by_its_caption():
+    """Regression: the album's uncaptioned items failed the search — every
+    album was dropped, its caption's keyword or not."""
+    f = AllowWithKeywordsFilter({"sale"})
+    album = [make_message("big sale"), make_message(""), make_message("")]
+    action, _ = run(f._process_album(album, events.NewMessage.Event))
+    assert action is FilterAction.CONTINUE
+    album = [make_message("nothing here"), make_message("")]
+    action, _ = run(f._process_album(album, events.NewMessage.Event))
+    assert action is FilterAction.DISCARD

@@ -645,6 +645,31 @@ def test_edit_links_pass_retries_a_username_a_transient_error_failed():
     assert [ents[0].url for _e, _m, _t, ents in client.edits] == [private_message_link(TGT, 907)]
 
 
+def test_edit_links_pass_keeps_a_link_with_no_mirror_cached():
+    """A link to a post with no mirror is a real answer (unlike a failed
+    username lookup): looked up once per pair, not once per post."""
+    db = run(InMemoryDatabase())
+    run(db.insert_batch([MirrorMessage(i, SRC, 900 + i, TGT) for i in (10, 11)]))
+    src_peer = -SRC - 1000000000000
+
+    def linking(mid):
+        return types.Message(id=mid, peer_id=types.PeerChannel(1), message="link", entities=[
+            types.MessageEntityTextUrl(offset=0, length=4, url=f"https://t.me/c/{src_peer}/7")])
+
+    lookups = []
+    get_messages = db.get_messages
+
+    async def counting(original_id, original_channel, *a, **kw):
+        lookups.append(original_id)
+        return await get_messages(original_id, original_channel, *a, **kw)
+
+    db.get_messages = counting
+    run(past_mode._edit_links_pass(
+        _EditFakeClient([linking(10), linking(11)]), db,
+        {(SRC, TGT): [_cfg(PastModeConfig(full_history=True, send_delay=0))]}, _LOG))
+    assert lookups.count(7) == 1
+
+
 def test_edit_links_pass_says_when_telegram_didnt_give_the_posts():
     """A drip runs it again next start then (its links aren't left for good)."""
     db = run(InMemoryDatabase())

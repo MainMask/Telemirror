@@ -479,6 +479,8 @@ def remove_filter_item(data: Any, index: int, f: int, fp: str, key: str, n: int)
     items = filter_items(seq[f], key)
     if not 0 <= n < len(items):
         raise ConfigError("stale")
+    if len(items) == 1 and REQUIRED_ARG.get(filter_name(seq[f])) == key:
+        raise ConfigError("no_items")  # an empty one fails the mirror's check
     target = items[n]
     value = _args_of(seq[f])[key]
     if isinstance(value, dict):

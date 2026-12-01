@@ -2,6 +2,7 @@
 dates, links, filter values — and ``ConfigError``, the refusal shown to the
 user (``texts.CONFIG_ERRORS``)."""
 
+import math
 import re
 from datetime import datetime
 from typing import Any
@@ -190,9 +191,12 @@ def parse_number(raw: str) -> Any:
     except ValueError:
         pass
     try:
-        return float(value)
+        number = float(value)
     except ValueError:
         raise ConfigError("bad_number", value) from None
+    if not math.isfinite(number):  # «nan», «inf»
+        raise ConfigError("bad_number", value)
+    return number
 
 
 def parse_text(raw: str) -> str:

@@ -5,6 +5,7 @@ from telemirror.messagefilters._media import (
     ReuploadCache,
     cached_media_result,
     source_media_id,
+    strict_media_mode,
 )
 from telemirror.messagefilters.base import FilterAction
 from telethon.tl import types
@@ -280,3 +281,32 @@ def test_a_failure_nobody_awaits_any_more_is_not_logged_as_unretrieved():
 
     run(scenario())
     assert unretrieved == []
+
+
+def test_get_or_create_doesnt_share_a_flight_across_strict_modes():
+    """The drip (strict_media_mode) and the live mirror share filter instances:
+    a download in flight for one mode is not awaited by the other — its
+    failure would come out raised or as a fallback by the starter's mode."""
+    c = ReuploadCache()
+    started: list = []
+    gate = None
+
+    async def factory():
+        started.append(strict_media_mode.get())
+        await gate.wait()
+        return None  # a fallback: not cached
+
+    async def call(strict):
+        strict_media_mode.set(strict)
+        return await c.get_or_create(1, factory)
+
+    async def scenario():
+        nonlocal gate
+        gate = asyncio.Event()
+        tasks = [asyncio.ensure_future(call(s)) for s in (True, False, True)]
+        await asyncio.sleep(0)
+        gate.set()
+        await asyncio.gather(*tasks)
+
+    run(scenario())
+    assert sorted(started) == [False, True]

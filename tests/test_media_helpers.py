@@ -290,3 +290,20 @@ def test_downloaded_tempfile_retries_then_yields(monkeypatch):
     run(go())
     assert calls["n"] == 2
     assert not os.path.exists(seen["path"])
+
+
+def test_download_retry_refresh_cut_off_raises_media_download_error(monkeypatch):
+    """Regression: a dropped connection during the refetch escaped as itself —
+    a strict-mode filter fell back (e.g. an unstamped photo) and the replay's
+    checkpoint moved past the post instead of retrying it."""
+    _no_sleep(monkeypatch)
+
+    class FakeClient:
+        async def download_media(self, message, **kwargs):
+            raise errors.FileReferenceExpiredError(request=None)
+
+        async def get_messages(self, chat_id, ids):
+            raise ConnectionError("Cannot send requests while disconnected")
+
+    with pytest.raises(MediaDownloadError, match="refresh failed"):
+        run(download_media_with_retry(_retry_msg(FakeClient()), file=bytes))

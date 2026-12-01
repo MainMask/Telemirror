@@ -135,3 +135,25 @@ def test_each_project_unit_is_checked_on_its_own(monkeypatch, tmp_path):
     found = health.check()
     assert [unit for unit, _ in found] == ["telemirror@b.service"]
     assert json.loads(state.read_text())["telemirror@b.service"]["nrestarts"] == 9
+
+
+def test_a_systemctl_failure_is_no_state(monkeypatch, tmp_path):
+    """Empty output (systemctl failed) twice in a row isn't «stuck», and the
+    saved state isn't overwritten with it."""
+    prev = {"nrestarts": 2, "active": "activating"}
+    state = _wire(monkeypatch, tmp_path, {}, prev=prev)
+    assert _problems() == []
+    assert _problems() == []
+    assert json.loads(state.read_text()) == {UNIT: prev}
+
+
+def test_a_systemctl_timeout_doesnt_stop_the_check(monkeypatch, tmp_path):
+    import subprocess
+
+    _wire(monkeypatch, tmp_path, {})
+
+    def hang(unit, *props):
+        raise subprocess.TimeoutExpired("systemctl", 10)
+
+    monkeypatch.setattr(health, "_show", hang)
+    assert _problems() == []

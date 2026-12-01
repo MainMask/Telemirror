@@ -407,6 +407,19 @@ def test_remove_and_stamp_photo_stamps_the_inpainted_image(monkeypatch, tmp_path
     assert Image.open(io.BytesIO(out)).size == (100, 80)  # the inpainted image, never the raw bytes
 
 
+def test_inpaint_keeps_the_photos_size(monkeypatch):
+    """Regression: SimpleLama pads to a multiple of 8 and gives the padded image
+    back — a mirrored strip at the edges, another aspect ratio."""
+    import cv2
+    import numpy as np
+    from PIL import Image
+
+    _ok, png = cv2.imencode(".png", np.zeros((853, 1277, 3), np.uint8))
+    monkeypatch.setattr(processor, "_detect_watermark", lambda image, config: (10, 10, 20, 20))
+    monkeypatch.setattr(processor, "_get_lama", lambda: lambda image, mask: Image.new("RGB", (1280, 856)))
+    assert processor._inpaint(png.tobytes(), WatermarkConfig()).size == (1277, 853)
+
+
 def _delogo_found(monkeypatch, codes):
     """A watermark found; each encode returns the next of ``codes``."""
     calls = []
