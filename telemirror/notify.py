@@ -27,12 +27,21 @@ RETRY_ALL = "♻️ Повторить все"  # bot.registry: the fail_all but
 FAILED_SCREEN = "❗ Не скопировано"  # bot.registry.SCREENS["fail"].title
 
 
-def parse_admins(raw: str) -> list:
-    """``PANEL_ADMIN_IDS``: comma/semicolon-separated ids; a bad item is skipped."""
+def parse_admins(raw: str, strict: bool = False) -> list:
+    """``PANEL_ADMIN_IDS``: comma/semicolon-separated ids. A bad item is
+    skipped, or with ``strict`` raises ValueError (the panel refuses to start)."""
     out = []
     for item in raw.replace(";", ",").split(","):
-        if item.strip().lstrip("-").isdigit():
-            out.append(int(item.strip()))
+        item = item.strip()
+        if not item:
+            continue
+        try:
+            out.append(int(item))
+        except ValueError:
+            if strict:
+                raise ValueError(
+                    f"PANEL_ADMIN_IDS: expected comma-separated Telegram user ids, got {item!r}"
+                ) from None
     return out
 
 

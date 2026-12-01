@@ -35,7 +35,7 @@ def _photo_message(client):
 
 
 def test_process_message_skips_process_photo_on_repeat_target_via_cache(monkeypatch):
-    async def _stamp(data, config):
+    async def _stamp(data, config, remove=False):
         return b"stamped"
 
     monkeypatch.setattr(wf, "async_stamp_watermark_on_image", _stamp)

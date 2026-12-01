@@ -77,7 +77,7 @@ async def on_timer(callback: CallbackQuery, callback_data: ActCB, sysd: Systemd,
     try:
         await (sysd.disable(unit) if on else sysd.enable(unit))
     except SystemdError as e:
-        await stale_tap(callback, texts.SYSTEMD_ERROR.format(detail=str(e)[:150]))
+        await stale_tap(callback, texts.systemd_error(e))
         return
     await callback.answer()
     note = (f"⏹ Выключено: {title(callback_data.a)}. {TIMER_OFF_NOTE[callback_data.a]}" if on

@@ -207,11 +207,15 @@ needed (❌ Юниты systemd: не установлены …).
 
 ## Notes
 
-- **Single CPU core.** The video watermark is a full re-encode: a clip
-  ≤ 5 min (`stamp_video_max_duration_s` in `mirror.config.yml`) pins the core
-  for 6-13 minutes, and forwarding everything else gets delayed for that
-  long. If that matters, lower the threshold to 120-180s or provision 2+
-  cores. Videos longer than the threshold are forwarded as-is, unwatermarked.
+- **Single CPU core.** The video watermark is a full re-encode — one pass,
+  removal and stamp together — and forwarding everything else waits while it
+  runs. A video is only re-encoded when it's ≤ `stamp_video_max_duration_s`
+  (300 s) long and its predicted encode time fits `stamp_video_max_encode_s`
+  (180 s); anything over is forwarded as-is, unwatermarked. The prediction
+  scales `stamp_video_encode_realtime_ratio` (0.73: measured at 1080p on a
+  1-vCPU host) by resolution and assumes ~30 fps, so a 60 fps clip takes about
+  twice as long as predicted. To watermark longer clips, raise the budget or
+  provision 2+ cores; on a different host, re-measure the ratio.
 - **Strict sandboxing is not enabled** (`ProtectHome`, `ProtectSystem=strict`):
   it breaks `__pycache__` writes under `/root/telemirror`, and the payoff for
   a solo bot is small. `PrivateTmp`, `NoNewPrivileges`, `ProtectSystem=full`

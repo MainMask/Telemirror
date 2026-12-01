@@ -426,4 +426,4 @@ def test_a_past_mode_error_names_its_direction(tmp_path):
     text = ONE_DIRECTION + "    past_mode: {last_n: 5, drip: {posts: 0, minutes: 1}}\n"
     out = import_config(tmp_path, "import telemirror.config", text)
     assert out.returncode != 0
-    assert "-1001->-1002: past_mode.drip.posts: expected a whole number ≥ 1, got 0" in out.stderr
+    assert "-1001->-1002: past_mode.drip: posts must be a whole number ≥ 1, got 0" in out.stderr

@@ -139,7 +139,7 @@ NAMES_LATER = ("<i>Каналы без названия покажутся по 
                f"{esc(menu_path('ca'))}.</i>")
 
 
-def _split(ref: object) -> tuple:
+def split_ref(ref: object) -> tuple:
     """``-100…#5`` → (-100…, "5"); a bad one → (None, "")."""
     chat, _, topic = str(ref).strip().partition("#")
     try:
@@ -149,12 +149,12 @@ def _split(ref: object) -> tuple:
 
 
 def named(ref: object, names: Names) -> bool:
-    return _split(ref)[0] in names
+    return split_ref(ref)[0] in names
 
 
 def chat(ref: object, names: Names = NO_NAMES) -> str:
     """A channel for a message: «<b>Название</b>», or its id when unknown."""
-    chat_id, topic = _split(ref)
+    chat_id, topic = split_ref(ref)
     if chat_id in names:
         text = f"<b>{esc(names[chat_id])}</b>"
         return text + (f" · тема {esc(topic)}" if topic else "")
@@ -163,7 +163,7 @@ def chat(ref: object, names: Names = NO_NAMES) -> str:
 
 def chat_plain(ref: object, names: Names = NO_NAMES, limit: int = 24) -> str:
     """A channel for a button (no HTML): its title cut to ``limit``, else its id."""
-    chat_id, topic = _split(ref)
+    chat_id, topic = split_ref(ref)
     if chat_id not in names:
         return str(ref)
     return cut(names[chat_id], limit) + (f" #{topic}" if topic else "")
@@ -231,6 +231,8 @@ PICKED = "📇 Выбрано: <b>{title}</b>"
 PICK_LATE = "Канал сейчас не нужен — выбор не применён."
 PICK_CLOSED = "📇 Выбор из списка закрыт — внизу снова меню."
 NO_PROJECT = "⛔ Проект не найден — возможно, его удалили."
+# an alert (plain text): a write tapped while the config can't be read
+CONFIG_BROKEN = f"⚠️ Файл настроек сейчас не читается — сначала исправьте его: {menu_path('cfg_get')}."
 CONFIRM_EXPIRED = "Подтверждение устарело — нажмите кнопку заново."
 # a project whose .jsession was removed by hand
 SESSION_MISSING = f"⛔ Вход в аккаунт проекта не найден. Выберите аккаунт: {menu_path('account')}."
@@ -272,6 +274,8 @@ CONFIG_ERRORS = {
     "self_loop": "Канал не может копировать сам в себя: <code>{detail}</code>",
     "bad_mode": "Неизвестный режим: <code>{detail}</code>",
     "read_only": "Файл настроек проекта не найден — менять нечего.",
+    "broken": "Файл настроек сейчас не читается — сначала исправьте его в файле: "
+    f"{esc(menu_path('cfg_get'))}.\n<code>{{detail}}</code>",
     "roundtrip": "Этот файл настроек написан вручную так, что панель не может его безопасно "
     f"изменить. Правьте его в файле: {esc(menu_path('cfg_get'))}.",
     "invalid": "Настройки не прошли проверку — ничего не изменено.\n<code>{detail}</code>",
@@ -304,6 +308,10 @@ CONFIG_ERRORS = {
     "not_channel": "По этому сообщению канал не определить: оно переслано не из канала (или его автор "
     "скрыл, откуда оно). Перешлите пост из самого канала или пришлите ID канала.",
 }
+
+
+def systemd_error(e: Exception) -> str:
+    return SYSTEMD_ERROR.format(detail=str(e)[:150])
 
 
 def unreadable(info) -> str:

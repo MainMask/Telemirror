@@ -8,8 +8,6 @@ Usage:
     python -m telemirror.tasks.clear_channels --yes     # no prompt (the panel's task unit)
 """
 
-import argparse
-import asyncio
 import logging
 from typing import Dict, Optional, Set
 
@@ -23,10 +21,9 @@ from telemirror.config import (
     DB_URL,
     LOG_LEVEL,
 )
-from telemirror.misc.log_setup import setup_stdout_logger
 from telemirror.misc.topics import topic_id_of
 from telemirror.storage import PostgresDatabase
-from telemirror.tasks._common import safe_call
+from telemirror.tasks._common import confirm, run_task, safe_call
 
 DELETE_BATCH = 100
 
@@ -166,8 +163,7 @@ async def _run(logger: logging.Logger, dry_run: bool, assume_yes: bool = False) 
         logger.info(f"  {channel_id} (DeleteHistory)")
 
     if not dry_run and not assume_yes:
-        answer = input("\nProceed with deletion? [y/N] ").strip().lower()
-        if answer != "y":
+        if not confirm("Proceed with deletion?"):
             logger.info("Cancelled.")
             return
 
@@ -209,24 +205,8 @@ async def _run(logger: logging.Logger, dry_run: bool, assume_yes: bool = False) 
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(prog="python -m telemirror.tasks.clear_channels", description="Clear telemirror's recipient channels")
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Only show what would be deleted, without deleting anything",
-    )
-    parser.add_argument(
-        "--yes",
-        action="store_true",
-        help="Don't ask for confirmation (non-interactive runs, e.g. the panel's task unit)",
-    )
-    args = parser.parse_args()
-
-    logger = setup_stdout_logger("purge_targets", LOG_LEVEL)
-    try:
-        asyncio.run(_run(logger, args.dry_run, args.yes))
-    except KeyboardInterrupt:
-        pass
+    run_task("clear_channels", "Clear telemirror's recipient channels", _run, LOG_LEVEL,
+             dry_run_help="Only show what would be deleted, without deleting anything")
 
 
 if __name__ == "__main__":

@@ -6,7 +6,16 @@ import itertools
 import typing
 import warnings
 
-from telethon import TelegramClient, functions, hints, types, utils
+from telethon import TelegramClient, errors, functions, hints, types, utils
+
+from telemirror.misc.lrucache import LRUCache
+
+# A re-uploading filter's album items (`InputMediaUploaded*`: one upload handle
+# per source item, reused by every target of a fan-out) → the InputMedia their
+# UploadMediaRequest gave back: converted once, not once per target. Dropped
+# when a send with them hits FileReferenceExpiredError (the fan-out's retry
+# then converts afresh).
+_uploaded_album_media: LRUCache[tuple, typing.Any] = LRUCache(capacity=64)
 
 
 async def send_message(
@@ -978,6 +987,7 @@ async def _send_album(
 
     # Need to upload the media first, but only if they're not cached yet
     media = []
+    used_keys = []
     for sent_count, file in enumerate(files):
         # Albums want :tl:`InputMedia` which, in theory, includes
         # :tl:`InputMediaUploadedPhoto`. However, using that will
@@ -991,7 +1001,13 @@ async def _send_album(
             progress_callback=used_callback,
             nosound_video=True,
         )
-        if isinstance(
+        key = None
+        if isinstance(fm, (types.InputMediaUploadedPhoto, types.InputMediaUploadedDocument)):
+            key = (type(fm), fm.file.id, getattr(fm, "mime_type", None), supports_streaming)
+        if key is not None and key in _uploaded_album_media:
+            fm = _uploaded_album_media[key]
+            used_keys.append(key)
+        elif isinstance(
             fm, (types.InputMediaUploadedPhoto, types.InputMediaPhotoExternal)
         ):
             r = await client(functions.messages.UploadMediaRequest(entity, media=fm))
@@ -1005,6 +1021,9 @@ async def _send_album(
             fm = utils.get_input_media(
                 r.document, supports_streaming=supports_streaming
             )
+        if key is not None and key not in _uploaded_album_media:
+            _uploaded_album_media[key] = fm
+            used_keys.append(key)
 
         if captions:
             caption, msg_entities = captions.pop()
@@ -1034,7 +1053,12 @@ async def _send_album(
         effect=message_effect_id,
         invert_media=invert_media,
     )
-    result = await client(request)
+    try:
+        result = await client(request)
+    except errors.FileReferenceExpiredError:
+        for key in used_keys:
+            _uploaded_album_media.pop(key, None)
+        raise
 
     random_ids = [m.random_id for m in media]
     return client._get_response_message(random_ids, result, entity)

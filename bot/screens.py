@@ -114,8 +114,13 @@ async def show(
     back: Optional[NavCB] = None,
     parent: str = "",
     primary: str = "",
+    writable: bool = True,
 ):
+    """``writable``: False — the config can't be written now, its ``writes``
+    buttons are left out."""
     key = project.key if project else ""
+    if not writable:
+        hidden = (*hidden, *(b.action for b in SCREENS[screen_id].buttons if b.writes))
     text = screen_text(screen_id, project, body=body, note=note, more=more, hidden=hidden, titles=titles,
                        own_hints=own_hints, parent=parent)
     kb = screen_kb(screen_id, key, i=i, pg=pg, h=h, hidden=hidden, titles=titles, own=own, back=back,

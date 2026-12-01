@@ -198,6 +198,16 @@ def test_read_only_when_the_file_is_missing(tmp_path):
     assert e.value.code == "read_only"
 
 
+def test_a_broken_file_is_refused_not_crashed_on(tmp_path):
+    """Every write path (the filter editor's buttons too) gets the refusal."""
+    project = _project(tmp_path, PYYAML_STYLE)
+    project.config_path.write_text("directions: [\n", encoding="utf-8")
+    with pytest.raises(cp.ConfigError) as e:
+        run(_store().update(project, lambda d: ce.toggle_global(d, "mode")))
+    assert e.value.code == "broken"
+    assert project.config_path.read_text(encoding="utf-8") == "directions: [\n"
+
+
 def test_fingerprint_is_stable_and_content_sensitive():
     a = {"from": [-1001], "to": [-1002], "filters": [{"SkipWithKeywordsFilter": {"keywords": {"b", "a"}}}]}
     b = {"from": [-1001], "to": [-1002], "filters": [{"SkipWithKeywordsFilter": {"keywords": {"a", "b"}}}]}
@@ -548,6 +558,18 @@ def test_one_pace_for_every_direction_with_a_history(tmp_path):
     with pytest.raises(cp.ConfigError) as e:
         run(_store().update(empty, lambda d: ce.set_replay_pace(d, {"posts": 1, "minutes": 1})))
     assert e.value.code == "no_history"
+
+
+def test_a_pace_is_each_directions_own_not_a_yaml_alias(tmp_path):
+    """Regression: one map put in every direction was dumped as ``&id001`` /
+    ``*id001`` — editing the first direction's pace by hand changed them all."""
+    two = WITH_FILTERS.replace("    filters:\n      - AllowWithKeywordsFilter:\n          keywords: [a, b]\n",
+                               "    past_mode:\n      last_n: 3\n")
+    project = _project(tmp_path, two)
+    run(_store().update(project, lambda d: ce.set_replay_pace(d, {"posts": 1, "minutes": 5})))
+    text = project.config_path.read_text(encoding="utf-8")
+    assert "&id" not in text and "*id" not in text
+    assert [d["past_mode"]["drip"] for d in _loaded(project)["directions"]] == [{"posts": 1, "minutes": 5}] * 2
 
 
 def test_a_new_direction_takes_the_projects_one_pace(tmp_path):

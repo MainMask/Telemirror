@@ -153,8 +153,8 @@ def test_reset_db_state_resets_broadcast_sync_only_for_broadcast_targets(
 
     db = run(InMemoryDatabase())
     run(db.insert_batch([MirrorMessage(1, bc, 501, bc_target)]))
-    run(db.set_broadcast_sync(bc, 1, None))
-    run(db.set_broadcast_sync(bc, 2, 1700000000))
+    run(db.set_broadcast_sync(bc, {1: None}))
+    run(db.set_broadcast_sync(bc, {2: 1700000000}))
 
     async def fake_open(**kw):
         return db

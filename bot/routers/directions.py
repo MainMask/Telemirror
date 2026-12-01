@@ -37,7 +37,7 @@ from bot.states import AddDirection, Input, leave_form
 from bot.texts import esc, head
 from bot.writes import save, saved_note
 from telemirror import stats
-from telemirror.projects import Project
+from telemirror.projects import Project, load_chat_names
 
 logger = logging.getLogger(__name__)
 router = Router(name="directions")
@@ -45,14 +45,6 @@ router = Router(name="directions")
 REPLAY = SCREENS["rpl"].title
 FIND_MAX = 20  # 🔎 Найти: matches shown
 SILENT_DAYS = 7  # 🔇: as the weekly report's «Ничего не пришло за неделю»
-
-
-def effective(d: Any, data: Any) -> tuple:
-    """(mode, edits repeated, deletes repeated): the direction's own, else the project's."""
-    mode = str(d.get("mode", data.get("mode", "copy")))
-    edit_on = not bool(d.get("disable_edit", data.get("disable_edit", False)))
-    delete_on = not bool(d.get("disable_delete", data.get("disable_delete", False)))
-    return mode, edit_on, delete_on
 
 
 def own_settings(d: Any, data: Any) -> list:
@@ -109,7 +101,7 @@ def _later(d: Any, names: dict) -> str:
 
 def _quiet(d: Any, counts: dict) -> Optional[int]:
     """stats.quiet_days of the direction's channels (sources × targets)."""
-    ids = [[texts._split(r)[0] for r in d.get(k) or []] for k in ("from", "to")]
+    ids = [[texts.split_ref(r)[0] for r in d.get(k) or []] for k in ("from", "to")]
     return stats.quiet_days(counts, [(s, t) for s in ids[0] for t in ids[1] if s is not None and t is not None])
 
 
@@ -125,10 +117,10 @@ def _last_post(days: Optional[int]) -> str:
     return {0: "сегодня", 1: "вчера"}.get(days, f"{days} дн. назад")
 
 
-def _row(n: int, d: Any, names: dict, counts: dict, data: Any) -> str:
-    """A direction's button: «3. Источник → Канал» and its marks."""
-    marks = (" 🧹" if d.get("filters") else "") + (" ✳️" if own_settings(d, data) else "") + \
-        (" 🔇" if _silent(_quiet(d, counts)) else "")
+def _row(n: int, d: Any, names: dict, own: bool, quiet: Optional[int]) -> str:
+    """A direction's button: «3. Источник → Канал» and its marks (``own``:
+    own_settings; ``quiet``: _quiet)."""
+    marks = (" 🧹" if d.get("filters") else "") + (" ✳️" if own else "") + (" 🔇" if _silent(quiet) else "")
     return (f"{n + 1}. {texts.short_refs(list(d.get('from') or []), names)} → "
             f"{texts.short_refs(list(d.get('to') or []), names)}{marks}")
 
@@ -144,14 +136,16 @@ async def directions_view(message: Message, edit: bool, nav: NavCB, *, project: 
     count = pages(len(dirs), settings.PAGE_SIZE)
     page = nav.pg % count
     counts = stats.load(project.key)
-    items = [button(_row(n, d, names, counts, info.data), _card(project, n, page)) for n, d in enumerate(dirs)]
+    owns = [bool(own_settings(d, info.data)) for d in dirs]
+    quiet = [_quiet(d, counts) for d in dirs]
+    items = [button(_row(n, d, names, owns[n], quiet[n]), _card(project, n, page)) for n, d in enumerate(dirs)]
     if not info.readable:
         body = texts.unreadable(info)
     elif dirs:
         body = f"Всего: <b>{len(dirs)}</b> · стр. {page + 1}/{count}. Каждая строка — откуда → куда."
-        if silent := sum(_silent(_quiet(d, counts)) for d in dirs):
+        if silent := sum(_silent(q) for q in quiet):
             body += f"\n🔇 Молчат {SILENT_DAYS} дней и больше: <b>{silent}</b>."
-        if any(d.get("filters") or own_settings(d, info.data) for d in dirs):
+        if any(d.get("filters") for d in dirs) or any(owns):
             body += "\nЗначки: 🧹 свои фильтры, ✳️ свои настройки в файле."
         if any(texts.any_unnamed(_chats(d), names) for d in dirs):
             body += "\n" + texts.NAMES_LATER
@@ -159,10 +153,9 @@ async def directions_view(message: Message, edit: bool, nav: NavCB, *, project: 
         body = ("Направлений пока нет. Направление — это откуда (канал-источник) и куда "
                 "(ваши каналы) копировать посты.")
     own = paged_rows(items, page, settings.PAGE_SIZE, lambda pg: _list(project, pg))
-    hidden: tuple = () if info.writable else ("dir_add",)
-    if not dirs:
-        hidden += ("dir_find",)
-    await show(message, edit, "dirs", project, body=body, note=note, own=own, pg=page, hidden=hidden)
+    hidden: tuple = () if dirs else ("dir_find",)
+    await show(message, edit, "dirs", project, body=body, note=note, own=own, pg=page, hidden=hidden,
+               writable=info.writable)
 
 
 @on_action(router, "dir_find")
@@ -172,7 +165,7 @@ async def on_find(callback: CallbackQuery, callback_data: ActCB, project: Projec
         f"{head(title('dir_find'))} — какой канал ищем?\n\n"
         f"Пришлите часть его названия или ID, перешлите пост из канала или нажмите {head(TITLES['pick'])}.\n\n"
         "<i>Поиск идёт и по источникам, и по вашим каналам.</i>",
-        _list(project, callback_data.pg), markup=pick_kb(), data={"kind": "dir_find", "p": project.key},
+        _list(project, callback_data.pg), chat=True, data={"kind": "dir_find", "p": project.key},
     )
 
 
@@ -183,11 +176,12 @@ async def find(message: Message, state: FSMContext, raw: str, data: dict, projec
     names, query, counts = info.names, raw.casefold(), stats.load(project.key)
 
     def hit(ref: Any) -> bool:
-        chat_id = texts._split(ref)[0]
+        chat_id = texts.split_ref(ref)[0]
         return query in str(ref) or query in names.get(chat_id, "").casefold()
 
     found = [(n, d) for n, d in enumerate(info.directions) if any(hit(r) for r in _chats(d))]
-    rows = [[button(_row(n, d, names, counts, info.data), _card(project, n, n // settings.PAGE_SIZE))] for n, d in found[:FIND_MAX]]
+    rows = [[button(_row(n, d, names, bool(own_settings(d, info.data)), _quiet(d, counts)),
+                    _card(project, n, n // settings.PAGE_SIZE))] for n, d in found[:FIND_MAX]]
     rows.append([button(title("dir_find"), ActCB(a="dir_find", p=project.key)),
                  button(BACK, _list(project))])
     if not found:
@@ -230,9 +224,8 @@ async def direction_view(message: Message, edit: bool, nav: NavCB, *, project: P
         lines.append(f"✳️ У этого направления в файле настроек свои: {', '.join(own)}.")
     titles = {"dir_delay": f"{title('dir_delay')}: " + ("по умолчанию" if delay is None else f"{delay} с"),
               **{kind: f"{title(kind)}: {len(d.get(side) or [])}" for kind, side in SIDES.items()}}
-    hidden = () if info.writable else ("dir_src", "dir_dst", "dir_delay", "dir_del")
     await show(message, edit, "dir", project, body="\n".join(lines), more=more, note=note,
-               titles=titles, hidden=hidden, i=nav.i, pg=nav.pg, h=configedit.fingerprint(d))
+               titles=titles, writable=info.writable, i=nav.i, pg=nav.pg, h=configedit.fingerprint(d))
 
 
 async def _tapped(callback: CallbackQuery, project: Project, cb: ActCB) -> Optional[Any]:
@@ -248,7 +241,7 @@ async def on_delete(callback: CallbackQuery, callback_data: ActCB, project: Proj
     cb = callback_data
     if (d := await _tapped(callback, project, cb)) is None:
         return
-    names = status.project_info(project).names
+    names = load_chat_names(project.key)
     await ask_confirm(
         callback, state,
         f"{head(title('dir_del'))} направление № {cb.i + 1}?\n\n📨 Откуда: {texts.refs(d.get('from') or [], names)}\n"
@@ -336,7 +329,7 @@ async def on_refs(callback: CallbackQuery, callback_data: ActCB, project: Projec
     await state.set_state(Input.value)
     # in the card's place: ✅ Готово puts the card back there
     await state.update_data(origin=_card(project, cb.i, cb.pg).pack(), kind=cb.a, p=project.key, i=cb.i,
-                            h=cb.h, pg=cb.pg, prompt=message_of(callback).message_id)
+                            h=cb.h, pg=cb.pg, prompt=message_of(callback).message_id, chat=True)
     await message_of(callback).edit_text(text, reply_markup=kb)
 
 
@@ -384,7 +377,7 @@ async def add_refs(message: Message, state: FSMContext, raw: str, data: dict, pr
         await message.answer(f"Этот канал уже в списке. {texts.SEND_AGAIN}")
         return
     await _save_refs(message, False, state, data, project, current + added, store, deps,
-                     f"✅ Добавлено: {texts.refs(added, status.project_info(project).names)}.")
+                     f"✅ Добавлено: {texts.refs(added, load_chat_names(project.key))}.")
 
 
 @router.callback_query(Input.value, ChoiceCB.filter(F.scope == "refs"))
@@ -412,7 +405,7 @@ async def on_refs_pick(callback: CallbackQuery, callback_data: ChoiceCB, state: 
         await stale_tap(callback, texts.config_error("no_refs"))
         return
     await callback.answer()
-    names = status.project_info(project).names
+    names = load_chat_names(project.key)
     await _save_refs(message_of(callback), True, state, data, project, [r for r in current if r != ref],
                      store, deps, f"✅ Убрано: {texts.chat(ref, names)}.")
 
@@ -424,11 +417,6 @@ SOURCE_ASK = f"{head(ADD)} — шаг 1 из 3.\n\n<b>Откуда</b> копи�
 ADD_HISTORY = [(TITLES["hist_none"], "hist_none"), (TITLES["hist_full"], "hist_full")]
 
 
-def _names_of(key: str) -> dict:
-    project = status.find(key)
-    return status.project_info(project).names if project else {}
-
-
 def _typed_or_forwarded(message: Message, key: str) -> str:
     project = status.find(key)
     return (remember_chat(project, message) if project else None) or (message.text or "")
@@ -436,10 +424,7 @@ def _typed_or_forwarded(message: Message, key: str) -> str:
 
 @on_action(router, "dir_add")
 async def on_add(callback: CallbackQuery, project: Project, state: FSMContext) -> None:
-    if not status.project_info(project).writable:
-        await stale_tap(callback, texts.config_error("read_only"))
-        return
-    await start_form(callback, state, AddDirection.source, SOURCE_ASK, _list(project), markup=pick_kb(),
+    await start_form(callback, state, AddDirection.source, SOURCE_ASK, _list(project), chat=True,
                      data={"p": project.key})
 
 
@@ -452,7 +437,7 @@ async def on_add_source(message: Message, state: FSMContext) -> None:
         await retry(message, e)
         return
     await ask(message, state, AddDirection.targets,
-              f"{head(ADD)} — шаг 2 из 3.\nОткуда: {texts.refs([source], _names_of(key))}\n\n"
+              f"{head(ADD)} — шаг 2 из 3.\nОткуда: {texts.refs([source], load_chat_names(key))}\n\n"
               f"<b>Куда</b> копировать? Укажите ваш канал.\n\n{CHAT_HOW}\n\n"
               "<i>Можно несколько: присылайте по одному или ID через запятую.</i>", pick_kb(),
               source=source, targets=[])
@@ -467,9 +452,10 @@ async def on_add_targets(message: Message, state: FSMContext) -> None:
         await retry(message, e)
         return
     targets = data.get("targets", []) + [t for t in new if t not in data.get("targets", [])]
+    names = load_chat_names(data["p"])
     await ask(message, state, AddDirection.targets,
-              f"{head(ADD)} — шаг 2 из 3.\n{texts.refs([data['source']], _names_of(data['p']))} → "
-              f"{texts.refs(targets, _names_of(data['p']))}\n\n"
+              f"{head(ADD)} — шаг 2 из 3.\n{texts.refs([data['source']], names)} → "
+              f"{texts.refs(targets, names)}\n\n"
               f"Добавьте ещё канал так же или нажмите {head(TITLES['done'])}, если других нет.",
               pick_kb(choice_kb("add_targets", [(TITLES["done"], "done")])), targets=targets)
 
@@ -517,8 +503,3 @@ async def on_add_history(callback: CallbackQuery, callback_data: ChoiceCB, state
         _list(project, -1), deps,  # the last page: the new one
         outcome=lambda done: done + check,
     )
-
-
-@router.message(AddDirection.choice)
-async def on_add_choice_typed(message: Message) -> None:
-    await message.answer(texts.USE_BUTTONS)

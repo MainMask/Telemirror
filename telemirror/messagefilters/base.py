@@ -1,6 +1,6 @@
 from abc import abstractmethod
 from enum import Enum
-from typing import Generic, List, NamedTuple, Protocol, Type, TypeVar
+from typing import ClassVar, Generic, List, NamedTuple, Protocol, Type, TypeVar
 
 from ..hints import EventAlbumMessage, EventEntity, EventLike, EventMessage
 
@@ -10,8 +10,6 @@ EVENT_TYPE = TypeVar("EVENT_TYPE", EventEntity, EventMessage, EventAlbumMessage)
 class FilterAction(int, Enum):
     CONTINUE = 0
     """Continue processing message, send/forward at the end of the filter sequence"""
-    FORCE_SEND = 1
-    """Send/forward message immediately, ignore other filters in sequence"""
     DISCARD = 2
     """Discard processing message, don`t send/forward message"""
 
@@ -22,6 +20,15 @@ class FilterResult(NamedTuple, Generic[EVENT_TYPE]):
 
 
 class MessageFilter(Protocol):
+    mutates_content: ClassVar[bool] = False
+    """Changes the post (text or media) — wasted under ``mode: forward``,
+    which sends the original (``telemirror.config`` refuses it there)."""
+
+    consumes_media: ClassVar[bool] = False
+    """Replaces the raw media with its own upload, leaving a later
+    WatermarkRemovalFilter nothing to process (``telemirror.config`` refuses
+    that order)."""
+
     @property
     def restricted_content_allowed(self) -> bool:
         """Indicates that restricted content is allowed or not to process"""
@@ -86,13 +93,8 @@ class MessageFilter(Protocol):
         """
         for idx, message in enumerate(album):
             filter_action, album[idx] = await self._process_message(message, event_type)
-            match filter_action:
-                case FilterAction.CONTINUE:
-                    continue
-                case FilterAction.DISCARD:
-                    return FilterResult(FilterAction.DISCARD, album)
-                case FilterAction.FORCE_SEND:
-                    return FilterResult(FilterAction.FORCE_SEND, album)
+            if filter_action is not FilterAction.CONTINUE:
+                return FilterResult(filter_action, album)
 
         return FilterResult(FilterAction.CONTINUE, album)
 
@@ -127,13 +129,8 @@ class CompositeMessageFilter(MessageFilter):
     ) -> FilterResult[EventEntity]:
         for f in self._filters:
             filter_action, entity = await f.process(entity, event_type)
-            match filter_action:
-                case FilterAction.CONTINUE:
-                    continue
-                case FilterAction.DISCARD:
-                    return FilterResult(FilterAction.DISCARD, entity)
-                case FilterAction.FORCE_SEND:
-                    return FilterResult(FilterAction.FORCE_SEND, entity)
+            if filter_action is not FilterAction.CONTINUE:
+                return FilterResult(filter_action, entity)
 
         return FilterResult(FilterAction.CONTINUE, entity)
 

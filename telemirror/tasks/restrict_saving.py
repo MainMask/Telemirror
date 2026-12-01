@@ -10,8 +10,6 @@ Usage:
     python -m telemirror.tasks.restrict_saving --yes      # no prompt (the panel's task unit)
 """
 
-import argparse
-import asyncio
 import functools
 import logging
 from pathlib import Path
@@ -22,16 +20,14 @@ from telethon.errors import ChatAdminRequiredError, RightForbiddenError
 from telethon.tl.functions.messages import ToggleNoForwardsRequest
 
 from telemirror.account import open_account
-from telemirror.config import CHAT_MAPPING, LOG_LEVEL, TELEMIRROR_PROJECT
-from telemirror.misc.log_setup import setup_stdout_logger
+from telemirror.config import CHAT_MAPPING, LOG_LEVEL, TELEMIRROR_PROJECT, _parse_chat_topic
+from telemirror.tasks._common import confirm, run_task
 from telemirror.tasks._common import safe_call as _safe_call
 
 # telemirror.config does not load the courses config (only telemirror.past reads it), but
 # Restrict Saving is needed on course recipients too — read the ids straight
 # from the file, the same way setup_mirrors.step_final_verify does.
-COURSES_CONFIG_PATH = (
-    Path(__file__).resolve().parent.parent / ".configs" / "citadel_courses.config.yml"
-)
+from telemirror.tasks.setup_mirrors import COURSES_CONFIG_PATH
 
 # ToggleNoForwards fails with these when the account isn't admin of a recipient —
 # treat as "skip", like a private channel (same handling as anonymize_groups.py).
@@ -54,7 +50,7 @@ def course_recipient_ids(path: Path = COURSES_CONFIG_PATH) -> Set[int]:
         return set()
     data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     return {
-        int(str(target).split("#")[0])
+        _parse_chat_topic(target)[0]
         for direction in data.get("directions", [])
         for target in direction.get("to", [])
     }
@@ -109,10 +105,7 @@ async def _run(logger: logging.Logger, dry_run: bool, assume_yes: bool = False) 
             return
 
         if not assume_yes:
-            answer = input(
-                f"\nEnable Restrict Saving Content in {len(targets)} chat(s)? [y/N] "
-            ).strip().lower()
-            if answer != "y":
+            if not confirm(f"Enable Restrict Saving Content in {len(targets)} chat(s)?"):
                 logger.info("Cancelled.")
                 return
 
@@ -145,27 +138,7 @@ async def _run(logger: logging.Logger, dry_run: bool, assume_yes: bool = False) 
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(
-        prog="python -m telemirror.tasks.restrict_saving",
-        description="Enable Restrict Saving Content on telemirror's recipients"
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Only show the plan, without making real changes",
-    )
-    parser.add_argument(
-        "--yes",
-        action="store_true",
-        help="Don't ask for confirmation (non-interactive runs, e.g. the panel's task unit)",
-    )
-    args = parser.parse_args()
-
-    logger = setup_stdout_logger("restrict_saving", LOG_LEVEL)
-    try:
-        asyncio.run(_run(logger, args.dry_run, args.yes))
-    except KeyboardInterrupt:
-        pass
+    run_task("restrict_saving", "Enable Restrict Saving Content on telemirror's recipients", _run, LOG_LEVEL)
 
 
 if __name__ == "__main__":

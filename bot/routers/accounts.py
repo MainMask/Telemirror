@@ -8,6 +8,7 @@ import asyncio
 import logging
 import os
 import re
+from collections import Counter
 from typing import Optional
 
 from aiogram import Bot, F, Router
@@ -32,13 +33,13 @@ from bot.routers._common import (
     start_form,
 )
 from bot.screens import open_screen, show, view
-from bot.sessions import account_label, account_of, session_files, users_of
+from bot.sessions import account_label, session_files, users_of
 from bot.states import Input, Login, NewProject, UploadSession, leave_form
 from bot.texts import esc, head, project_label
 from telemirror import projects
 from telemirror.misc import session_import
 from telemirror.misc.jsession import TDESKTOP_APP, load_jsession, save_jsession
-from telemirror.misc.telegram_client import new_tdesktop_client
+from telemirror.misc.telegram_client import FLOOD_ERRORS, new_tdesktop_client
 
 logger = logging.getLogger(__name__)
 router = Router(name="accounts")
@@ -58,8 +59,9 @@ async def accounts_view(message: Message, edit: bool, nav: NavCB, *, note: str =
     paths = session_files()
     page = nav.pg % pages(len(paths), settings.PAGE_SIZE)
     items = []
+    holders = Counter(p.session_path.resolve() for p in projects.list_projects())  # as users_of, once
     for n, path in enumerate(paths):
-        used = len(users_of(path))
+        used = holders[(projects.REPO_DIR / path).resolve()]
         items.append(button(f"{ROW_ACCOUNT} {account_label(path)} · проектов: {used}", NavCB(s="acct", i=n, pg=page)))
     body = ("Аккаунтов пока нет. От имени аккаунта Telegram зеркало читает каналы-источники и "
             "публикует в ваших каналах. Войдите по номеру или загрузите файл входа.") if not paths else (
@@ -77,12 +79,13 @@ async def account_view(message: Message, edit: bool, nav: NavCB, *, note: str = 
         await show(message, edit, "acc", note=texts.STALE_BUTTON)
         return
     path = paths[nav.i]
-    acc, used = account_of(path), users_of(path)
+    used = users_of(path)
     try:
-        app = load_jsession(str(projects.REPO_DIR / path)).get("application") or {}
+        jsession = load_jsession(str(projects.REPO_DIR / path))
     except (OSError, ValueError) as e:
-        app = {}
+        jsession = {}
         note = note or f"⚠️ Файл не читается: <code>{esc(e)}</code>"
+    acc, app = jsession.get("account") or {}, jsession.get("application") or {}
     name = " ".join(filter(None, (acc.get("first_name"), acc.get("last_name")))) or texts.UNKNOWN
     body = "\n".join([
         f"👤 <b>{esc(account_label(path))}</b>",
@@ -287,7 +290,7 @@ async def on_phone(message: Message, state: FSMContext) -> None:
     try:
         await _timed(client.connect())
         sent = await _timed(client.send_code_request(f"+{phone}"))
-    except errors.FloodWaitError as e:
+    except FLOOD_ERRORS as e:
         await client.disconnect()
         await end_form(message, state, too_many(e.seconds))
         return
@@ -308,7 +311,7 @@ async def on_resend(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
     try:
         sent = await _timed(login.client.send_code_request(f"+{login.phone}"))
-    except errors.FloodWaitError as e:
+    except FLOOD_ERRORS as e:
         await message_of(callback).answer(too_many(e.seconds))
         return
     except Exception as e:  # noqa: BLE001 - the step stays: the old code may still work
@@ -345,7 +348,7 @@ async def on_code(message: Message, state: FSMContext, deps: dict) -> None:
                   "⌛ Код больше не действует: истёк или Telegram аннулировал его, увидев слитно.\n\n"
                   f"Нажмите {head(TITLES['resend'])} и пришлите новый код через пробелы.", resend_kb())
         return
-    except errors.FloodWaitError as e:
+    except FLOOD_ERRORS as e:
         await message.answer(f"{too_many(e.seconds)} Затем пришлите код снова.")
         return
     except Exception as e:  # noqa: BLE001 - the form ends (end_form drops the client)
@@ -370,7 +373,7 @@ async def on_password(message: Message, state: FSMContext, deps: dict) -> None:
     except errors.PasswordHashInvalidError:
         await message.answer(f"Неверный пароль. {texts.SEND_AGAIN}")
         return
-    except errors.FloodWaitError as e:
+    except FLOOD_ERRORS as e:
         await message.answer(f"{too_many(e.seconds)} Затем пришлите пароль снова.")
         return
     except Exception as e:  # noqa: BLE001 - the form ends (end_form drops the client)

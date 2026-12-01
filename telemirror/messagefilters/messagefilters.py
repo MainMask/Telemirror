@@ -5,6 +5,7 @@ from urllib.parse import parse_qsl, urlencode
 from telethon import events, types, utils
 
 from ..hints import EventAlbumMessage, EventEntity, EventLike, EventMessage
+from ..misc.lrucache import LRUCache
 from ..misc.urlmatcher import UrlMatcher
 from ..mixins import (
     ChannelName,
@@ -121,6 +122,8 @@ class UrlMessageFilter(UpdateEntitiesParams, MessageFilter):
             Filter all mentions without nicknames (by user id).
             Defaults to False.
     """
+
+    mutates_content = True
 
     def __init__(
         self: "UrlMessageFilter",
@@ -252,6 +255,8 @@ class ForwardFormatFilter(ChannelName, MessageLink, UpdateEntitiesParams, Messag
         and `{message_text}` are placeholders to actual incoming message values.
     """
 
+    mutates_content = True
+
     MESSAGE_PLACEHOLDER: str = "{message_text}"
     CHANNEL_NAME_PLACEHOLDER: str = "{channel_name}"
     MESSAGE_LINK_PLACEHOLDER: str = "{message_link}"
@@ -300,6 +305,10 @@ class ForwardFormatFilter(ChannelName, MessageLink, UpdateEntitiesParams, Messag
         from telethon.extensions import markdown as md_parser
 
         self._parser = md_parser
+        # _carries_header's answers by (chat, id, edit_date): an edit runs this
+        # (one per direction, shared by its targets) once per mirror — one
+        # lookup per edit, not one per target.
+        self._header_cache: LRUCache[tuple, bool] = LRUCache(capacity=64)
 
     async def _process_message(
         self, message: EventMessage, event_type: Type[EventLike]
@@ -350,9 +359,9 @@ class ForwardFormatFilter(ChannelName, MessageLink, UpdateEntitiesParams, Messag
 
         # In UTF-16 units, like every Telegram entity offset: an astral emoji
         # (e.g. 🚀) before the placeholder is 2 units, not 1 code point.
-        message_offset = len(utils.add_surrogate(
+        message_offset = _utf16_len(
             pre_formatted_text[: pre_formatted_text.find(self.MESSAGE_PLACEHOLDER)]
-        ))
+        )
 
         if message.entities and message_offset > 0:
             # Move message entities to start of message placeholder
@@ -361,10 +370,11 @@ class ForwardFormatFilter(ChannelName, MessageLink, UpdateEntitiesParams, Messag
 
         if pre_formatted_entities:
             # Update entities position after message placeholder
-            message_placeholder_length_diff = len(
+            message_placeholder_length_diff = (
                 # Telegram offsets are calculated with surrogates
-                utils.add_surrogate(message.message or "")
-            ) - len(self.MESSAGE_PLACEHOLDER)
+                _utf16_len(message.message or "")
+                - len(self.MESSAGE_PLACEHOLDER)
+            )
 
             # Shift entities after the placeholder and resize the ones that
             # contain it (e.g. `**{message_text}**`) to the substituted body.
@@ -388,8 +398,7 @@ class ForwardFormatFilter(ChannelName, MessageLink, UpdateEntitiesParams, Messag
 
         return FilterResult(FilterAction.CONTINUE, message)
 
-    @staticmethod
-    async def _carries_header(message: EventMessage) -> bool:
+    async def _carries_header(self, message: EventMessage) -> bool:
         """Whether this empty album item got the header at send time: the
         album's first item when no item has text (``_process_album``). One
         request for the items around it (an album is at most 10); False when
@@ -397,6 +406,9 @@ class ForwardFormatFilter(ChannelName, MessageLink, UpdateEntitiesParams, Messag
         client = getattr(message, "_client", None)
         if client is None:
             return False
+        key = (message.chat_id, message.id, message.edit_date)
+        if key in self._header_cache:
+            return self._header_cache[key]
         try:
             around = await client.get_messages(
                 # ids start at 1: the first posts of a channel have no 9 before them
@@ -405,8 +417,10 @@ class ForwardFormatFilter(ChannelName, MessageLink, UpdateEntitiesParams, Messag
         except Exception:  # noqa: BLE001 - a best-effort guess, never fatal to the edit
             return False
         album = [m for m in around if m is not None and m.grouped_id == message.grouped_id]
-        return (bool(album) and not any(m.message for m in album)
-                and min(m.id for m in album) == message.id)
+        carries = (bool(album) and not any(m.message for m in album)
+                   and min(m.id for m in album) == message.id)
+        self._header_cache[key] = carries
+        return carries
 
     async def _process_album(
         self, album: EventAlbumMessage, event_type: Type[EventLike]
@@ -453,6 +467,8 @@ class KeywordReplaceFilter(UpdateEntitiesParams, MessageFilter):
     Args:
         keywords (dict[str, str]): Keywords map
     """
+
+    mutates_content = True
 
     def __init__(self, keywords: dict[str, str]) -> None:
         # (compiled pattern, replacement, is_regex) — applied to the plain text,
@@ -572,6 +588,8 @@ class StripFooterFilter(MessageFilter):
     Args:
         max_lines (`int`, optional): Lines with links to cut, at most. Defaults to 3.
     """
+
+    mutates_content = True
 
     def __init__(self, max_lines: int = 3) -> None:
         if int(max_lines) < 1:

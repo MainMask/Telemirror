@@ -140,10 +140,9 @@ def test_checkpoint_and_drip_state(with_db):
 def test_broadcast_sync(with_db):
     async def scenario(db):
         assert await db.get_broadcast_sync(SRC) == {}
-        await db.set_broadcast_sync(SRC, 1, None)
-        await db.set_broadcast_sync(SRC, 2, 100)
-        await db.set_broadcast_sync(SRC, 1, 150)  # upsert
-        await db.set_broadcast_sync(SRC_B, 1, 5)
+        await db.set_broadcast_sync(SRC, {1: None, 2: 100})
+        await db.set_broadcast_sync(SRC, {1: 150})  # upsert
+        await db.set_broadcast_sync(SRC_B, {1: 5})
         assert await db.get_broadcast_sync(SRC) == {1: 150, 2: 100}
         await db.delete_broadcast_sync(SRC, [])
         await db.delete_broadcast_sync(SRC, [1, 999])

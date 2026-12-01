@@ -15,7 +15,7 @@ from aiogram.types import CallbackQuery, Message
 from bot import configedit, configparse, filtercatalog, settings, status, texts
 from bot.callbacks import ChoiceCB, FltCB, NavCB
 from bot.configstore import ConfigStore
-from bot.keyboards.common import button, choice_kb, paged_rows, pages, pick_kb
+from bot.keyboards.common import button, choice_kb, paged_rows, pages
 from bot.registry import (
     CHECKED,
     ROW_REMOVE,
@@ -500,7 +500,7 @@ async def on_typed(callback: CallbackQuery, callback_data: FltCB, project: Proje
         callback, state, Input.value,
         f"{head(('➕ ' if c.a == '+' else '📝 ') + name)}: {esc(label(arg.key))}{current} — "
         + (NAMES_ASK if names else _ask_text(entry, arg.key, arg.kind)),
-        _card(project, c.d, c.f), markup=pick_kb() if arg.kind == "ids" else None,
+        _card(project, c.d, c.f), chat=arg.kind == "ids",
         data={"kind": "filter_items" if c.a == "+" else "filter_value", "p": project.key, "cb": c.pack(),
               "arg": arg.key, "arg_kind": "set" if names else arg.kind,
               "int_keys": configedit.int_keys(entry, arg.key)},

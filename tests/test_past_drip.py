@@ -811,3 +811,65 @@ def test_the_mirror_runs_the_history_beside_it_and_stops_it_with_itself():
 
     run(mirror._Mirroring__connect_client(_ShutdownClient(live)))
     assert cancelled == [True]
+
+
+_COLLAPSED = ValueError("Request was unsuccessful 6 time(s)")  # Telethon's own retries of a server error spent
+
+
+def test_telethons_spent_retries_mid_pass_are_waited_out_too(monkeypatch):
+    """The same Telegram trouble as a ServerError, once Telethon has retried it
+    itself: waited out, not the pair stopped till the next start."""
+    turns = past_mode._Turns(2)
+    calls, waits = [], []
+
+    async def direction(client, db, src, tgt, cfgs, logger, total=None, turns=None, max_id=0, live=None):
+        await turns.take((src, tgt))
+        calls.append(True)
+        if len(calls) == 1:
+            raise _COLLAPSED
+        return 1
+
+    async def sleep(seconds):
+        waits.append(seconds)
+
+    monkeypatch.setattr(past_mode, "_replay_direction", direction)
+    monkeypatch.setattr(past_mode.asyncio, "sleep", sleep)
+    assert run(past_mode._replay_with_retry(object(), run(InMemoryDatabase()), SRC, TGT,
+                                            [_cfg(_drip(full_history=True))], _LOG, turns=turns)) == 1
+    assert waits == [past_mode._TRANSIENT_RETRY_WAIT]
+
+
+def test_a_bug_mid_pass_is_not_retried(monkeypatch):
+    """Any other ValueError is a real bug: raised at once, as before."""
+    turns = past_mode._Turns(2)
+
+    async def direction(client, db, src, tgt, cfgs, logger, total=None, turns=None, max_id=0, live=None):
+        raise ValueError("a bug")
+
+    monkeypatch.setattr(past_mode, "_replay_direction", direction)
+    with pytest.raises(ValueError, match="a bug"):
+        run(past_mode._replay_with_retry(object(), run(InMemoryDatabase()), SRC, TGT,
+                                         [_cfg(_drip(full_history=True))], _LOG, turns=turns))
+
+
+@pytest.mark.parametrize("error, copied", [(_COLLAPSED, True), (ValueError("a bug"), False)])
+def test_spent_retries_looking_up_the_bound_are_waited_out(monkeypatch, error, copied):
+    _drip_mapping(monkeypatch)
+    replayed = []
+    _replays(monkeypatch, replayed)
+    waits = []
+
+    class Client(FakeClient):
+        async def get_messages(self, entity, **kw):
+            if not waits and not replayed:
+                waits.append("failed")
+                raise error
+            return await super().get_messages(entity, **kw)
+
+    async def sleep(seconds):
+        waits.append(seconds)
+
+    monkeypatch.setattr(past_mode.asyncio, "sleep", sleep)
+    run(past_mode.drip_history(Client([]), run(InMemoryDatabase()), _LOG))
+    assert bool(replayed) is copied
+    assert (past_mode._TRANSIENT_RETRY_WAIT in waits) is copied

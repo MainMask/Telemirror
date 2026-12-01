@@ -7,7 +7,7 @@ import os
 import tempfile
 import time
 from collections import OrderedDict
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from functools import wraps
 from typing import Any, Awaitable, Callable, Optional
 
@@ -16,6 +16,7 @@ from telethon.tl import types
 
 from ..hints import EventMessage
 from ..misc.links import private_message_link
+from ..misc.telegram_client import FLOOD_ERRORS, is_collapsed_server_error
 from .base import FilterAction, FilterResult
 
 logger = logging.getLogger(__name__)
@@ -93,8 +94,8 @@ async def download_media_with_retry(message: EventMessage, **kwargs):
     A Telegram DC hiccup makes ``GetFileRequest`` time out; Telethon's own ``_call``
     retries its server errors ~6× over ~12s and, with ``raise_last_call_error``
     off, collapses them into ``ValueError('Request was unsuccessful N time(s)')`` —
-    so that string is the only ValueError worth a slow retry, a bare one is a real
-    bug. FloodWaitError is a deliberate omission: it must reach past_mode's retry
+    the only ValueError worth a slow retry (``is_collapsed_server_error``), a bare
+    one is a real bug. FloodWaitError is a deliberate omission: it must reach past_mode's retry
     wrapper. When the retries are spent the failure is re-raised as
     ``MediaDownloadError``; a non-transient error propagates unchanged.
 
@@ -145,7 +146,7 @@ async def download_media_with_retry(message: EventMessage, **kwargs):
             # with `refreshed` already True and raises, above.
             continue
         except (ConnectionError, asyncio.TimeoutError, ValueError) as e:
-            transient = not isinstance(e, ValueError) or "unsuccessful" in str(e)
+            transient = not isinstance(e, ValueError) or is_collapsed_server_error(e)
             if not transient:
                 raise
             link = private_message_link(message.chat_id, message.id)
@@ -196,7 +197,7 @@ def reupload_errors(
         async def wrapper(self, message, *args, **kwargs):
             try:
                 return await fn(self, message, *args, **kwargs)
-            except (errors.FloodWaitError, errors.FloodPremiumWaitError):
+            except FLOOD_ERRORS:
                 raise
             except MediaDownloadError:
                 if strict_media_mode.get():
@@ -229,7 +230,7 @@ class ReuploadCache:
     Instances live for the process either way.
     """
 
-    def __init__(self, size: int = 16, ttl: float = 600.0) -> None:
+    def __init__(self, size: int = 256, ttl: float = 600.0) -> None:
         self._size = size
         self._ttl = ttl
         self._data: OrderedDict[int, tuple[float, Any]] = OrderedDict()
@@ -391,17 +392,21 @@ def filename_of(document: types.Document) -> Optional[str]:
     )
 
 
+@contextmanager
+def temp_path(suffix: str = ""):
+    """Yield a fresh temp file's path, always clean up."""
+    with tempfile.NamedTemporaryFile(prefix="telemirror-tmp-", suffix=suffix, delete=False) as f:
+        path = f.name
+    try:
+        yield path
+    finally:
+        if os.path.exists(path):
+            os.unlink(path)
+
+
 @asynccontextmanager
 async def downloaded_tempfile(message: EventMessage, suffix: str = ""):
     """Download ``message``'s media to a temp file, yield its path, always clean up."""
-    tmp_path = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            prefix="telemirror-tmp-", suffix=suffix, delete=False
-        ) as f:
-            tmp_path = f.name
+    with temp_path(suffix) as tmp_path:
         await download_media_with_retry(message, file=tmp_path)
         yield tmp_path
-    finally:
-        if tmp_path and os.path.exists(tmp_path):
-            os.unlink(tmp_path)

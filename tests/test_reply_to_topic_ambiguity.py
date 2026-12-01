@@ -4,7 +4,7 @@ collapse two mirrors of the same source message that share a
 has no topic column, so the two rows are indistinguishable by DB lookup
 alone). Picking either one risks reply-chaining to a mirror living in the
 wrong topic; the safe fallback is to skip reply-chaining for that target
-(post as a plain topic message instead of guessing). See REVIEW.md."""
+(post as a plain topic message instead of guessing)."""
 
 import logging
 

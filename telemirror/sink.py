@@ -80,18 +80,21 @@ class LiveSink:
             self.stats.flush()
             self._stats_at = now
         if self._unnoticed and self._notifier is not None and now - self._notice_at >= self.NOTICE_EVERY_SEC:
-            text = self.notice_text()
-            self._unnoticed, self._notice_at = 0, now
-            await self._notifier.send(text, failed_buttons(self.key))
+            self._notice_at = now
+            await self._send_notice()
 
     async def aclose(self) -> None:
         """The mirror stops: the files, then the notice still due — now, not a
         minute later (there's no later)."""
         self.close()
         if self._unnoticed and self._notifier is not None:
-            text = self.notice_text()
-            self._unnoticed = 0
-            await self._notifier.send(text, failed_buttons(self.key))
+            await self._send_notice()
+
+    async def _send_notice(self) -> None:
+        assert self._notifier is not None
+        text = self.notice_text()
+        self._unnoticed = 0
+        await self._notifier.send(text, failed_buttons(self.key))
 
     def close(self) -> None:
         """Write what's in memory."""

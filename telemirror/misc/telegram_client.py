@@ -3,10 +3,40 @@ import logging
 import time
 from typing import Awaitable, Callable, Optional
 
-from telethon import TelegramClient, errors, functions
+from telethon import TelegramClient, errors, functions, utils
 from telethon.sessions import StringSession
 
+from telemirror.misc.jsession import TDESKTOP_APP
+
 logger = logging.getLogger(__name__)
+
+# The account-wide rate limits Telegram raises once a wait exceeds the
+# client's flood_sleep_threshold (shorter ones telethon sleeps out itself).
+FLOOD_ERRORS = (errors.FloodWaitError, errors.FloodPremiumWaitError)
+
+def is_collapsed_server_error(e: BaseException) -> bool:
+    """Telethon's own retries of a server error spent: with
+    ``raise_last_call_error`` off, ``_call`` collapses them into
+    ``ValueError('Request was unsuccessful N time(s)')`` — transient, unlike a
+    bare ValueError (a real bug, or get_entity's "username not occupied")."""
+    return isinstance(e, ValueError) and "unsuccessful" in str(e)
+
+
+NOT_AUTHORIZED = (
+    "Not authorized. Sign in again (python -m telemirror.login, or 👤 Аккаунты in the "
+    "panel) and give the project the new session."
+)
+
+
+async def logged_in(client: TelegramClient, log: logging.Logger):
+    """The account behind the connected ``client`` (logged); RuntimeError
+    when the session is no longer authorized."""
+    me = await client.get_me()
+    if me is None:
+        raise RuntimeError(NOT_AUTHORIZED)
+    at_username = f" (@{me.username})" if getattr(me, "username", None) else ""
+    log.info(f"Logged in as {utils.get_display_name(me)}{at_username}")
+    return me
 
 
 def _consume_task_result(task: "asyncio.Task") -> None:
@@ -74,7 +104,7 @@ def connection_probe(
             disconnected_since = None
             try:
                 await asyncio.wait_for(client(functions.updates.GetStateRequest()), timeout=timeout_sec)
-            except (errors.FloodWaitError, errors.FloodPremiumWaitError) as e:
+            except FLOOD_ERRORS as e:
                 log.warning("watchdog: rate-limited (%ss), still healthy", e.seconds)
                 failures = 0
                 return True
@@ -162,8 +192,6 @@ def new_tdesktop_client() -> TelegramClient:
     """A fresh, signed-out client with the Telegram Desktop fingerprint new
     sessions are created with (``jsession.TDESKTOP_APP``): the sign-in by phone
     of ``telemirror.login`` and of the panel's 👤 Аккаунты."""
-    from telemirror.misc.jsession import TDESKTOP_APP
-
     client = TelegramClient(
         StringSession(), TDESKTOP_APP["api_id"], TDESKTOP_APP["api_hash"],
         device_model=TDESKTOP_APP["device_name"], system_version=TDESKTOP_APP["sdk"],
@@ -186,8 +214,10 @@ def build_telegram_client(
     connection_retries: int,
     retry_delay: int,
 ) -> TelegramClient:
-    """Build a markdown-parse-mode ``TelegramClient`` from the shared session
-    and API credentials.
+    """Build a ``TelegramClient`` from the shared session and API credentials.
+
+    No parse_mode: every text the client sends carries its own entities, so
+    a raw ``**2**`` or ``[a](b)`` is never turned into formatting.
 
     ``flood_sleep_threshold=300`` is fixed project-wide: Telethon auto-sleeps
     any FloodWait under that, and both the live mirror and past_mode's retry
@@ -210,5 +240,5 @@ def build_telegram_client(
         **lang_kwargs,
     )
     apply_lang_pack(client, lang_pack)
-    client.parse_mode = "markdown"
+    client.parse_mode = None
     return client

@@ -26,8 +26,8 @@ from telemirror.projects import Project
 router = Router(name="replay")
 
 
-def with_history(project: Project) -> int:
-    return sum(1 for d in status.project_info(project).directions if d.get("past_mode"))
+def with_history(info: status.ProjectInfo) -> int:
+    return sum(1 for d in info.directions if d.get("past_mode"))
 
 
 def delay_text(data) -> str:
@@ -40,12 +40,13 @@ def delay_text(data) -> str:
 
 
 def pace_text(data) -> str:
-    values = {configedit.pace_key(v) for v in configedit.replay_paces(data)}
+    paces = configedit.replay_paces(data)
+    values = {configedit.pace_key(v) for v in paces}
     if not values:
         return texts.UNKNOWN
     if len(values) > 1:
         return "разный"
-    return texts.pace_text(configedit.replay_paces(data)[0])
+    return texts.pace_text(paces[0])
 
 
 def drips(data) -> bool:
@@ -87,10 +88,10 @@ async def replay_view(message: Message, edit: bool, nav: NavCB, *, project: Proj
     # Проект's «Изменения ещё не применены», with its 🔁 right here. Not for any
     # other change: ▶️ reads the config itself, the mirror resumes with it.
     live = st if drip else await status.unit_state(sysd, project.live_unit)
-    pending = bool(info.snapshot and live and live.running and live.since and info.snapshot.mtime > live.since
-                   and (drip or await _units.dripping(sysd, project.live_unit, live)))
+    pending = info.newer_than(live) and (drip or (await _units.drip_state(sysd, project.live_unit, live))[0] == "")
+    line = await _units.last_progress(sysd, unit, st)  # read once: the drip's state and the progress
     if drip:
-        kind, pairs = await _units.drip_state(sysd, unit, st) if running else ("", "")
+        kind, pairs = _units.drip_kind(line) if running else ("", "")
         if not running:
             state = "⏸ ждёт запуска зеркала"
         elif kind == "done":
@@ -104,11 +105,12 @@ async def replay_view(message: Message, edit: bool, nav: NavCB, *, project: Proj
         lines = [f"Состояние: <b>{state}</b>"]
     else:
         lines = [f"Состояние: <b>{_units.state_text(project, unit, st)}</b>"]
-    if line := await _units.progress(sysd, unit, st):
-        lines.append(line)
+    if progress := _units.progress_text(line):
+        lines.append(progress)
     if pending:
         lines.append(f"⚠️ <b>Изменения ещё не применены</b> — нажмите «{registry.title('rpl_restart')}».")
-    if info.writable and info.directions and not with_history(project):
+    history = with_history(info)
+    if info.writable and info.directions and not history:
         lines.append(f"👉 Сначала выберите, какие посты копировать: «{registry.title('rpl_hist')}».")
     if not sysd.available:
         lines.append(texts.SYSTEMD_UNAVAILABLE)
@@ -117,9 +119,7 @@ async def replay_view(message: Message, edit: bool, nav: NavCB, *, project: Proj
         hidden = ("rpl_start", "rpl_stop", "rpl_delay")
     if not pending:
         hidden += ("rpl_restart",)
-    if not info.writable:
-        hidden += ("rpl_hist", "rpl_delay", "rpl_pace")
-    elif not with_history(project):
+    if not history:
         hidden += ("rpl_delay", "rpl_pace")
     titles = {"rpl_hist": f"{registry.title('rpl_hist')}: {history_summary(info.data)}",
               "rpl_delay": f"{registry.title('rpl_delay')}: {delay_text(info.data)}",
@@ -132,17 +132,18 @@ async def replay_view(message: Message, edit: bool, nav: NavCB, *, project: Proj
         more = ("Уже скопированные посты пропускаются; если прервать, в следующий раз продолжится с того же места. "
                 "Пока идёт копирование истории, новые посты этого аккаунта не копируются — догонят после.")
     primary = ("rpl_restart" if pending else
-               "rpl_start" if not running and not drip and info.writable and with_history(project) else "")
+               "rpl_start" if not running and not drip and info.writable and history else "")
     await show(message, edit, "rpl", project, body="\n".join(lines), more=more, note=note, hidden=hidden,
-               titles=titles, pg=nav.pg, primary=primary)
+               titles=titles, pg=nav.pg, primary=primary, writable=info.writable)
 
 
 @on_action(router, "rpl_delay")
 async def on_delay(callback: CallbackQuery, project: Project, state: FSMContext) -> None:
-    if not with_history(project):
+    info = status.project_info(project)
+    if not with_history(info):
         await stale_tap(callback, texts.config_error("no_history"))
         return
-    current = delay_text(status.project_info(project).data)
+    current = delay_text(info.data)
     await start_form(
         callback, state, Input.value,
         f"{head(registry.title('rpl_delay'))} — сейчас: {current}.\n\n"
@@ -167,10 +168,11 @@ async def set_delay(message: Message, state: FSMContext, raw: str, data: dict, p
 
 @on_action(router, "rpl_pace")
 async def on_pace(callback: CallbackQuery, project: Project, state: FSMContext) -> None:
-    if not with_history(project):
+    info = status.project_info(project)
+    if not with_history(info):
         await stale_tap(callback, texts.config_error("no_history"))
         return
-    current = pace_text(status.project_info(project).data)
+    current = pace_text(info.data)
     await start_form(
         callback, state, Input.value,
         f"{head(registry.title('rpl_pace'))} — сейчас: {current}.\n\n"
@@ -209,10 +211,11 @@ async def on_start(callback: CallbackQuery, project: Project, state: FSMContext,
     unit = project.past_unit
     if not await _units.can_start(callback, sysd, runtime, project, unit):
         return
-    if not with_history(project):
+    info = status.project_info(project)
+    if not with_history(info):
         await stale_tap(callback, texts.config_error("no_history"))
         return
-    if drips(status.project_info(project).data):  # a pace set since: the mirror copies it
+    if drips(info.data):  # a pace set since: the mirror copies it
         await stale_tap(callback)
         return
     question = (f"{head(registry.title('rpl_start'))} копирование истории?\n\nСкопируются старые посты "

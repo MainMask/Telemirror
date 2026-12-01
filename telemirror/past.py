@@ -12,27 +12,31 @@ import logging
 import sys
 import time
 from contextlib import nullcontext
-from copy import deepcopy
 from datetime import datetime
 from functools import partial
 from time import monotonic
 from typing import Awaitable, Callable, Dict, List, Optional, Tuple, Union
 
-from telethon import TelegramClient, errors, events, utils
+from telethon import TelegramClient, errors, events
 from telethon.tl import types
 
 from telemirror.account import open_account
 from telemirror.config import CHAT_MAPPING, DB_URL, LOG_LEVEL, TELEMIRROR_PROJECT
 from telemirror.directions import DirectionConfig
 from telemirror.messagefilters import FilterAction, MediaDownloadError
-from telemirror.mirroring import EventProcessor
+from telemirror.mirroring import EventProcessor, caption_too_long
 from telemirror.misc.links import private_message_link
 from telemirror.notify import BotNotifier
 from telemirror.misc.log_setup import setup_stdout_logger
 from telemirror.misc import sdnotify
 from telemirror.misc.message_groups import iter_message_groups
 from telemirror.misc.signals import cancel_on_sigterm
-from telemirror.misc.telegram_client import cancel_and_await, connection_probe
+from telemirror.misc.telegram_client import (
+    FLOOD_ERRORS,
+    cancel_and_await,
+    connection_probe,
+    is_collapsed_server_error,
+)
 from telemirror.storage import Database, MirrorMessage, open_database
 
 _LOG_EVERY = 25  # log progress every N messages/albums
@@ -63,6 +67,12 @@ _FLOOD_RETRY_LIMIT = 20
 _TRANSIENT = (OSError, errors.ServerError, errors.TimedOutError)  # OSError: ConnectionError, TimeoutError
 _TRANSIENT_RETRY_WAIT = 60  # seconds
 _TRANSIENT_RETRY_LIMIT = 5
+
+
+def _is_transient(e: BaseException) -> bool:
+    """`_TRANSIENT`, or the same server trouble once Telethon's own retries of
+    it are spent (a ValueError) — any other ValueError is a real bug."""
+    return isinstance(e, _TRANSIENT) or is_collapsed_server_error(e)
 
 
 def _configure_logging(log_level: str) -> logging.Logger:
@@ -164,7 +174,6 @@ async def _integrity_check(
             f"{prefix}: checkpoint={checkpoint} is set, but no mirrors were found "
             "(possibly every message was filtered out, or a DB issue)"
         )
-        return checkpoint, 0
 
     return checkpoint, mirror_count
 
@@ -245,13 +254,6 @@ async def _replay_direction(
     if checkpoint is not None:
         logger.info(f"{prefix}: resuming from message_id={checkpoint}")
 
-    if total is None:
-        try:
-            total = (await client.get_messages(source_id, limit=0)).total
-        except Exception as e:
-            logger.warning(f"{prefix}: failed to get total: {e}")
-            total = 0
-
     if pm.drip_interval is not None:
         # What's left of the interval since the pair's last sent post (an
         # earlier run's, kept in the DB) — waited out before this pass sends.
@@ -311,14 +313,21 @@ async def _replay_direction(
             # iter_message_groups sees the next non-matching message),
             # splitting it across two replay passes. Bounded by `processed`
             # in the consumption loop below instead.
-        elif checkpoint is not None or pm.since_date is not None:
-            # not the whole channel: only what's after the checkpoint / the date
-            iter_total = await _remaining(
-                client, source_id, checkpoint, pm.since_date, total, logger, prefix, max_id
-            )
         else:
-            # a drip's: up to its bound, not the live mirror's posts since
-            iter_total = min(total, max_id - 1) if max_id else total
+            if total is None:
+                try:
+                    total = (await client.get_messages(source_id, limit=0)).total
+                except Exception as e:
+                    logger.warning(f"{prefix}: failed to get total: {e}")
+                    total = 0
+            if checkpoint is not None or pm.since_date is not None:
+                # not the whole channel: only what's after the checkpoint / the date
+                iter_total = await _remaining(
+                    client, source_id, checkpoint, pm.since_date, total, logger, prefix, max_id
+                )
+            else:
+                # a drip's: up to its bound, not the live mirror's posts since
+                iter_total = min(total, max_id - 1) if max_id else total
 
     if iter_total > 0:
         if pm.drip_interval is not None:
@@ -404,40 +413,33 @@ async def _replay_direction(
             waited = True
         return waited
 
-    async def process_single(msg) -> None:
+    async def process(group) -> None:
+        """One post: a message, or an album (a list)."""
         nonlocal processed, messages_done
         started = monotonic()
-        before = await mirrors_of([msg.id]) if pm.drip_interval is not None else 0
-        link = private_message_link(source_id, msg.id)
-        await processor.new_message(source_id, msg, link)
-        await database.set_past_mode_checkpoint(source_id, target_id, msg.id)
-        processed += 1
-        messages_done += 1
-        _log_step()
-        await pace([msg.id], before, started)
-
-    async def process_album(album: List) -> None:
-        nonlocal processed, messages_done
-        started = monotonic()
-        ids = [m.id for m in album]
+        items = group if isinstance(group, list) else [group]
+        ids = [m.id for m in items]
         before = await mirrors_of(ids) if pm.drip_interval is not None else 0
-        link = private_message_link(source_id, album[0].id)
-        try:
-            await processor.new_album(source_id, album, link)
-        except MediaDownloadError as e:
-            # The whole album failed together (no partial per-config send happens
-            # before this propagates) — if retries are exhausted, give up on the
-            # WHOLE album, not just the one item that failed, so earlier siblings
-            # aren't silently excluded by a checkpoint landing between them.
-            # e.message_id is overwritten for that checkpoint purpose only;
-            # e.failed_message_id (set in MediaDownloadError.__init__)
-            # still points at the item that actually failed to download, for
-            # the skip notification below.
-            e.message_id = album[-1].id
-            raise
-        await database.set_past_mode_checkpoint(source_id, target_id, album[-1].id)
+        link = private_message_link(source_id, items[0].id)
+        if not isinstance(group, list):
+            await processor.new_message(source_id, group, link)
+        else:
+            try:
+                await processor.new_album(source_id, items, link)
+            except MediaDownloadError as e:
+                # The whole album failed together (no partial per-config send
+                # happens before this propagates) — if retries are exhausted,
+                # give up on the WHOLE album, not just the one item that failed,
+                # so earlier siblings aren't silently excluded by a checkpoint
+                # landing between them. e.message_id is overwritten for that
+                # checkpoint purpose only; e.failed_message_id (set in
+                # MediaDownloadError.__init__) still points at the item that
+                # actually failed to download, for the skip notification below.
+                e.message_id = items[-1].id
+                raise
+        await database.set_past_mode_checkpoint(source_id, target_id, items[-1].id)
         processed += 1
-        messages_done += len(album)
+        messages_done += len(items)
         _log_step()
         await pace(ids, before, started)
 
@@ -467,10 +469,7 @@ async def _replay_direction(
                     iter_kwargs.pop("offset_date", None)
                 fetched_again = True
                 break
-            if isinstance(group, list):
-                await process_album(group)
-            else:
-                await process_single(group)
+            await process(group)
 
     if owed is not None and turns is not None and turns.left > 1:
         # The other pairs' next post only after this one's interval; with none
@@ -510,6 +509,20 @@ async def _notify_skipped(source_id: int, message_id: int, unit: str, logger: lo
         logger.warning("could not tell the admins about the skipped post")
 
 
+class _Stall:
+    """Retries at one checkpoint: progress since the last stall starts a fresh budget."""
+
+    def __init__(self) -> None:
+        self.n = 0
+        self.at: object = object()  # sentinel: no stall seen yet
+
+    def bump(self, checkpoint: object) -> int:
+        if checkpoint != self.at:
+            self.n, self.at = 0, checkpoint
+        self.n += 1
+        return self.n
+
+
 async def _replay_with_retry(
     client: TelegramClient,
     database: Database,
@@ -532,24 +545,15 @@ async def _replay_with_retry(
     (mirroring re-raises both flood types). The checkpoint is saved as we go,
     so after sleeping we resume from where we left off.
     """
-    media_failures = 0
-    media_failure_checkpoint = object()  # sentinel: no stall seen yet
-    flood_failures = 0
-    flood_failure_checkpoint = object()  # sentinel: no stall seen yet
-    transient_failures = 0
-    transient_failure_checkpoint = object()  # sentinel: no stall seen yet
+    media, flood, transient = _Stall(), _Stall(), _Stall()
     while True:
         try:
             return await _replay_direction(
                 client, database, source_id, target_id, cfgs, logger, total, turns=turns, max_id=max_id,
                 live=live,
             )
-        except (errors.FloodWaitError, errors.FloodPremiumWaitError) as e:
-            checkpoint = await database.get_past_mode_checkpoint(source_id, target_id)
-            if checkpoint != flood_failure_checkpoint:
-                flood_failures = 0  # progressed since the last stall — fresh budget
-                flood_failure_checkpoint = checkpoint
-            flood_failures += 1
+        except FLOOD_ERRORS as e:
+            flood_failures = flood.bump(await database.get_past_mode_checkpoint(source_id, target_id))
             if flood_failures > _FLOOD_RETRY_LIMIT:
                 logger.error(
                     f"FloodWait recurring at the same checkpoint after "
@@ -563,14 +567,10 @@ async def _replay_with_retry(
                 f"({flood_failures}/{_FLOOD_RETRY_LIMIT})..."
             )
             await asyncio.sleep(e.seconds)
-        except _TRANSIENT as e:
-            if turns is None:
+        except (*_TRANSIENT, ValueError) as e:
+            if turns is None or not _is_transient(e):
                 raise  # the unit: systemd restarts it from the checkpoint
-            checkpoint = await database.get_past_mode_checkpoint(source_id, target_id)
-            if checkpoint != transient_failure_checkpoint:
-                transient_failures = 0  # progressed since the last stall — fresh budget
-                transient_failure_checkpoint = checkpoint
-            transient_failures += 1
+            transient_failures = transient.bump(await database.get_past_mode_checkpoint(source_id, target_id))
             if transient_failures > _TRANSIENT_RETRY_LIMIT:
                 raise
             logger.warning(
@@ -580,11 +580,7 @@ async def _replay_with_retry(
             turns.give((source_id, target_id))  # the other pairs' posts meanwhile, if they can
             await asyncio.sleep(_TRANSIENT_RETRY_WAIT)
         except MediaDownloadError as e:
-            checkpoint = await database.get_past_mode_checkpoint(source_id, target_id)
-            if checkpoint != media_failure_checkpoint:
-                media_failures = 0  # progressed since the last stall — fresh budget
-                media_failure_checkpoint = checkpoint
-            media_failures += 1
+            media_failures = media.bump(await database.get_past_mode_checkpoint(source_id, target_id))
             if media_failures > _MEDIA_RETRY_LIMIT:
                 if e.message_id is None:
                     raise  # can't skip what we can't name
@@ -599,8 +595,7 @@ async def _replay_with_retry(
                 unit = "past" if cfgs[0].past_mode.drip_interval is None else "live"
                 await _notify_skipped(source_id, e.failed_message_id, unit, logger)
                 await database.set_past_mode_checkpoint(source_id, target_id, e.message_id)
-                media_failures = 0
-                media_failure_checkpoint = e.message_id
+                media.n, media.at = 0, e.message_id
                 continue
             logger.warning(
                 f"{e} — waiting {_MEDIA_RETRY_WAIT}s and retrying from the checkpoint "
@@ -657,6 +652,10 @@ async def _edit_links_pass(
             mirror_map.setdefault(m.original_id, []).append(m)
         _ids = list(mirror_map.keys())
         _BATCH = 100
+        # One URL's lookup for the whole pair: its mirrors don't change while
+        # this pass runs alone. Beside the live mirror they can (a post it
+        # copies meanwhile), so then it's per source message, as below.
+        pair_link_cache: Optional[dict] = None if beside_live else {}
         edited = 0
         # Stream the source messages batch by batch — for a full_history replay
         # `mirrors` can be tens of thousands, and accumulating every Message
@@ -690,16 +689,17 @@ async def _edit_links_pass(
                 # docstring), so one `link_cache` is shared across every
                 # mirror of this src_msg — same reasoning as `new_message`/
                 # `new_album`'s per-event cache in mirroring.py.
-                link_cache: dict = {}
+                link_cache: dict = {} if pair_link_cache is None else pair_link_cache
                 # Baseline for the "does this pass touch any link at all"
-                # check below — identical for every mirror of this src_msg.
-                entities_before = deepcopy(src_msg.entities)
+                # check below — identical for every mirror of this src_msg
+                # (each one rewrites its own copy_message, src_msg stays as is).
+                entities_before = src_msg.entities
                 text_before = src_msg.message
                 for mirror in mirror_map[src_msg.id]:
                     mirror_cfg = EventProcessor._config_for_topic(
                         copy_cfgs, mirror.source_topic_id, mirror.mirror_topic_id,
                         lambda c: False,
-                    ) or cfg
+                    )
                     msg_copy = processor.copy_message(src_msg)
                     await processor._rewrite_links(
                         msg_copy, source_id, target_id, mirror_cfg.fallback_link_url,
@@ -740,6 +740,12 @@ async def _edit_links_pass(
                     planned.append(
                         (mirror, filtered.message or "", filtered.entities or [], src_msg.edit_date)
                     )
+                if pair_link_cache is not None:
+                    # An empty answer may be a transient failure to resolve
+                    # the username (a fallback link): it stays this post's
+                    # own, the next post with that URL looks it up again.
+                    for url in [u for u, v in pair_link_cache.items() if v == {}]:
+                        del pair_link_cache[url]
 
             if not planned:
                 continue
@@ -768,7 +774,7 @@ async def _edit_links_pass(
                     cur.media is not None
                     and not isinstance(cur.media, types.MessageMediaWebPage)
                     and not cur.message
-                    and len(utils.add_surrogate(text)) > 1024
+                    and caption_too_long(text)
                 ):
                     # Sent via the caption-split fallback (empty caption + an
                     # untracked text reply): the caption can't hold this text.
@@ -801,7 +807,7 @@ async def _edit_links_pass(
                         f"{prefix}: error editing {mirror.mirror_id}: "
                         f"{type(e).__name__}: {e}"
                     )
-                    if isinstance(e, _TRANSIENT + (errors.FloodWaitError, errors.FloodPremiumWaitError)):
+                    if _is_transient(e) or isinstance(e, FLOOD_ERRORS):
                         complete = False  # the network or Telegram, not a refusal: worth another pass
 
         if edited:
@@ -827,7 +833,7 @@ async def _edit_waiting_out_flood(client: TelegramClient, logger: logging.Logger
     no live mirror beside, nothing to check)."""
     try:
         await client.edit_message(**kwargs)
-    except (errors.FloodWaitError, errors.FloodPremiumWaitError) as e:
+    except FLOOD_ERRORS as e:
         logger.warning(f"{prefix}: FloodWait {e.seconds}s while fixing links — waiting it out")
         await asyncio.sleep(e.seconds)
         if edited_since is None or not await edited_since():
@@ -943,26 +949,27 @@ async def _drip_history(client: TelegramClient, database: Database, logger: logg
         # coming in between would be neither's — lost (as `_sync_broadcast_channel`:
         # a visible duplicate rather than a silent loss).
         bounds: Dict[int, Union[int, Exception]] = {}
+        totals: Dict[int, Optional[int]] = {}  # the source's message count, from the same request
         for src in {src for src, _ in todo}:
             tries = 0
             while src not in bounds:
                 try:
                     newest = await client.get_messages(src, limit=1)
                     bounds[src] = newest[0].id + 1 if newest else 1  # max_id is exclusive
-                except (errors.FloodWaitError, errors.FloodPremiumWaitError) as e:
+                    totals[src] = getattr(newest, "total", None)
+                except FLOOD_ERRORS as e:
                     # waited out, as a pass does: the whole account waits anyway
                     quiet.warning(f"[PastMode] drip: FloodWait {e.seconds}s, waiting and retrying")
                     await asyncio.sleep(e.seconds)
-                except _TRANSIENT as e:
+                except Exception as e:
                     tries += 1
-                    if tries > _TRANSIENT_RETRY_LIMIT:
+                    # not transient — a source gone: its pairs give up, not every pair
+                    if not _is_transient(e) or tries > _TRANSIENT_RETRY_LIMIT:
                         bounds[src] = e
                         continue
                     quiet.warning(f"[PastMode] drip: {src}'s newest post not found ({type(e).__name__}: {e}), "
                                   f"retrying in {_TRANSIENT_RETRY_WAIT}s ({tries}/{_TRANSIENT_RETRY_LIMIT})")
                     await asyncio.sleep(_TRANSIENT_RETRY_WAIT)
-                except Exception as e:  # a source gone: its pairs give up, not every pair
-                    bounds[src] = e
         quiet.info(f"[PastMode] drip: {len(todo)} channel pair(s) taking turns, alongside the live mirror")
         # A restart waits out the rest of the interval since the last post *any*
         # pair sent — not only the pair it resumes with (its own pass does that).
@@ -982,8 +989,8 @@ async def _drip_history(client: TelegramClient, database: Database, logger: logg
                 bound = bounds[src]
                 if isinstance(bound, Exception):  # a fresh one per pair: its traceback isn't stacked
                     raise RuntimeError(f"its newest post not found: {type(bound).__name__}: {bound}") from bound
-                sent = await _replay_with_retry(client, database, src, tgt, cfgs, quiet, turns=turns,
-                                                max_id=bound, live=live)
+                sent = await _replay_with_retry(client, database, src, tgt, cfgs, quiet,
+                                                total=totals.get(src), turns=turns, max_id=bound, live=live)
                 await database.set_drip_done(src, tgt, _strategy_label(cfgs[0].past_mode) + _LINKS_LEFT)
             except Exception as e:
                 # Not DRIP_STOPPED: the panel would show the whole drip stopped

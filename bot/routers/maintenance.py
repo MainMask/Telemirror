@@ -16,7 +16,6 @@ from aiogram.types import CallbackQuery, Message
 from bot import configedit, configparse, configstore, filtercatalog, registry, settings, status, texts
 from bot.callbacks import ActCB, NavCB
 from bot.configparse import ConfigError
-from bot.keyboards.common import pick_kb
 from bot.registry import CHECK, CHECKED, RUN, SCREENS, TITLES, UNCHECKED, YES, YES_DELETE, title
 from bot.routers import _units
 from bot.routers._common import (
@@ -32,7 +31,7 @@ from bot.screens import show, view
 from bot.states import Input, leave_form
 from bot.systemd import Systemd, UnitState
 from bot.texts import esc, head
-from telemirror.projects import Project, access_report_path
+from telemirror.projects import Project, access_report_path, load_chat_names
 
 logger = logging.getLogger(__name__)
 router = Router(name="maintenance")
@@ -201,7 +200,7 @@ async def task_view(message: Message, edit: bool, nav: NavCB, *, project: Projec
         titles["sp_max"] = f"{title('sp_max')}: {opts.get('max_pins', settings.SYNC_PINS_DEFAULT_MAX_PINS)}"
         titles["sp_only"] = f"{title('sp_only')}: {len(only) if only else 'все'}"
         if only:
-            names = status.project_info(project).names
+            names = load_chat_names(project.key)
             body += "\n\nВыбранные источники: " + texts.refs(only, names)
             if texts.any_unnamed(only, names):
                 body += "\n" + texts.NAMES_LATER
@@ -243,7 +242,8 @@ SP_ASKS = {
 def donors_of(project: Project) -> set:
     """The project's sources (and its broadcast channel) — what --only may name."""
     data = status.project_info(project).data
-    ids = {configparse.chat_of(configparse.ref_str(r)) for d in configedit.directions(data) for r in d.get("from") or []}
+    # split_ref: a hand-broken `from:` is skipped, not a crash of the screen
+    ids = {texts.split_ref(r)[0] for d in configedit.directions(data) for r in d.get("from") or []} - {None}
     if isinstance(data.get("broadcast_channel"), int):
         ids.add(data["broadcast_channel"])
     return ids
@@ -256,12 +256,12 @@ async def on_option(callback: CallbackQuery, callback_data: ActCB, project: Proj
     if callback_data.a == "sp_max":
         current = str(opts.get("max_pins", settings.SYNC_PINS_DEFAULT_MAX_PINS))
     else:
-        current = texts.refs(opts["only"], status.project_info(project).names) if opts.get("only") else "все"
+        current = texts.refs(opts["only"], load_chat_names(project.key)) if opts.get("only") else "все"
     low, high = settings.SYNC_PINS_MAX_PINS
     await start_form(
         callback, state, Input.value,
         f"{head(title(callback_data.a))} — сейчас: {current}.\n\n{SP_ASKS[callback_data.a].format(low=low, high=high)}",
-        _screen(project, "sp"), markup=pick_kb() if callback_data.a == "sp_only" else None,
+        _screen(project, "sp"), chat=callback_data.a == "sp_only",
         data={"kind": callback_data.a, "p": project.key},
     )
 
@@ -280,8 +280,9 @@ async def set_option(message: Message, state: FSMContext, raw: str, data: dict, 
         opts["max_pins"] = int(raw)
     else:
         donors = [configparse.chat_of(r) for r in configparse.parse_chat_refs(raw)]
-        if unknown := [d for d in donors if d not in donors_of(project)]:
-            names = status.project_info(project).names
+        known = donors_of(project)
+        if unknown := [d for d in donors if d not in known]:
+            names = load_chat_names(project.key)
             await message.answer(f"⚠️ Это не источники проекта: {texts.refs(unknown, names)}\n{texts.SEND_AGAIN}")
             return
         opts["only"] = tuple(dict.fromkeys(donors))
@@ -346,7 +347,7 @@ async def _run(callback: CallbackQuery, project: Project, task: str, dry: bool, 
         (settings.TASK_ENV_DIR / f"{project.key}.env").write_text(env_file_text(task, args), encoding="utf-8")
     except OSError as e:
         logger.error("panel: writing the env of %s failed: %s", project.task_unit, e)
-        await stale_tap(callback, texts.SYSTEMD_ERROR.format(detail=str(e)[:150]))
+        await stale_tap(callback, texts.systemd_error(e))
         return
     if not await _units.launch(callback, sysd, runtime, project, project.task_unit):
         return

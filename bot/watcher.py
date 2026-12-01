@@ -102,9 +102,8 @@ async def watch(bot: Bot, sysd: Systemd, admin_ids: frozenset) -> None:
     while True:
         try:
             found = list_projects()
-            states = {
-                (p, unit): await status.unit_state(sysd, unit) for p in found for unit in p.units
-            }
+            keys = [(p, unit) for p in found for unit in p.units]
+            states = dict(zip(keys, await status.unit_states(sysd, [u for _, u in keys]), strict=True))
             for notice in watcher.step(states):
                 await _notify(bot, admin_ids, notice.text, notice.nav)
             watcher.forget_gone({unit for _, unit in states})

@@ -33,16 +33,11 @@ from telemirror.projects import list_projects
 
 router = Router(name="menu")
 
-# typed inputs that take a channel: a forwarded post from it will do
-CHAT_INPUTS = frozenset({"dir_src", "dir_dst", "dir_find", "global", "sp_only"})
-
 
 async def welcome(name: str, sysd: Systemd) -> str:
     found = list_projects()
-    running = 0
-    for p in found:
-        st = await status.unit_state(sysd, p.live_unit)
-        running += bool(st and st.running)
+    states = await status.unit_states(sysd, [p.live_unit for p in found])
+    running = sum(bool(st and st.running) for st in states)
     sections = "\n".join(f"{head(t)} — {esc(BY_TITLE[t].hint)}" for t in MAIN_MENU)
     return (
         f"👋 Здравствуйте, <b>{esc(name or 'администратор')}</b>!\n\n"
@@ -164,8 +159,7 @@ async def on_input(message: Message, state: FSMContext, deps: dict, **rest) -> N
             await leave_form(message.chat.id, state)
             return
     try:
-        takes_chat = form.get("kind") in CHAT_INPUTS or form.get("arg_kind") == "ids"  # a filter's channels
-        forwarded = remember_chat(project, message) if project and takes_chat else None
+        forwarded = remember_chat(project, message) if project and form.get("chat") else None
     except ConfigError as e:
         await retry(message, e)
         return

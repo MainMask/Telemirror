@@ -75,7 +75,6 @@ class Database(ABC):
         """
         raise NotImplementedError
 
-    @abstractmethod
     async def get_messages(
         self: "Database", original_id: int, original_channel: int
     ) -> List[MirrorMessage]:
@@ -89,7 +88,7 @@ class Database(ABC):
         Returns:
             List[MirrorMessage]
         """
-        raise NotImplementedError
+        return await self.get_messages_batch([original_id], original_channel)
 
     @abstractmethod
     async def get_messages_batch(
@@ -225,9 +224,10 @@ class Database(ABC):
 
     @abstractmethod
     async def set_broadcast_sync(
-        self: "Database", source: int, message_id: int, edit_ts: Optional[int]
+        self: "Database", source: int, edits: Dict[int, Optional[int]]
     ) -> None:
-        """Upserts the broadcast-sync state for one source message."""
+        """Upserts the broadcast-sync state of these source messages
+        (``{message_id: edit_ts}``)."""
         raise NotImplementedError
 
     @abstractmethod
@@ -300,6 +300,14 @@ async def open_database(db_url: Optional[str], logger: logging.Logger) -> "Datab
     return await InMemoryDatabase()
 
 
+def _keep(store: dict, key, rows: list) -> None:
+    """``rows`` left under ``key``; the key dropped when none are."""
+    if rows:
+        store[key] = rows
+    else:
+        store.pop(key, None)
+
+
 class InMemoryDatabase(Database):
     """
     In-memory database: process-lifetime, bounded (``MAX_CAPACITY`` source
@@ -312,7 +320,8 @@ class InMemoryDatabase(Database):
     def __init__(
         self: "InMemoryDatabase", max_capacity: int = MAX_CAPACITY
     ) -> None:
-        self.__storage = LRUCache[str, List[MirrorMessage]](capacity=max_capacity)
+        # (original_channel, original_id) → its mirrors
+        self.__storage = LRUCache[Tuple[int, int], List[MirrorMessage]](capacity=max_capacity)
         self.__checkpoints: Dict[Tuple[int, int], int] = {}
         self.__drips: Dict[Tuple[int, int], Tuple[Optional[float], Optional[str]]] = {}
         self.__capacity = max_capacity
@@ -333,27 +342,13 @@ class InMemoryDatabase(Database):
             entity (`List[MirrorMessage]`): List of `MirrorMessage` objects
         """
         for e in entity:
-            self.__storage.setdefault(
-                self.__build_message_key(e.original_id, e.original_channel), []
-            ).append(e)
+            self.__storage.setdefault((e.original_channel, e.original_id), []).append(e)
 
     async def get_messages(
         self: "InMemoryDatabase", original_id: int, original_channel: int
     ) -> List[MirrorMessage]:
-        """
-        Finds `MirrorMessage` objects with `original_id` and `original_channel` values
-
-        Args:
-            original_id (`int`): Original message ID
-            original_channel (`int`): Source channel ID
-
-        Returns:
-            List[MirrorMessage]
-        """
         # a copy: a caller's change must not reach the stored list
-        return list(self.__storage.get(
-            self.__build_message_key(original_id, original_channel), []
-        ))
+        return list(self.__storage.get((original_channel, original_id), []))
 
     async def get_messages_batch(
         self: "InMemoryDatabase", original_ids: List[int], original_channel: int
@@ -371,9 +366,7 @@ class InMemoryDatabase(Database):
         return [
             msg
             for idx in original_ids
-            for msg in self.__storage.get(
-                self.__build_message_key(idx, original_channel), []
-            )
+            for msg in self.__storage.get((original_channel, idx), [])
         ]
 
     async def delete_messages_for_channels_batch(
@@ -384,27 +377,19 @@ class InMemoryDatabase(Database):
         mirror_id_sets = {
             channel: set(ids) for channel, ids in mirror_ids_by_channel.items()
         }
-        prefix = f"{original_channel}:"
-        for key in list(self.__storage.keys()):
-            if not key.startswith(prefix):
-                continue
-            kept = [
+        for key in [k for k in self.__storage if k[0] == original_channel]:
+            _keep(self.__storage, key, [
                 m for m in self.__storage[key]
                 if m.mirror_id not in mirror_id_sets.get(m.mirror_channel, ())
-            ]
-            if kept:
-                self.__storage[key] = kept
-            else:
-                self.__storage.pop(key, None)
+            ])
 
     async def get_messages_for_channel_pair(
         self: "InMemoryDatabase", original_channel: int, mirror_channel: int
     ) -> List[MirrorMessage]:
-        prefix = f"{original_channel}:"
         return [
             m
             for key, msgs in self.__storage.items()
-            if key.startswith(prefix)
+            if key[0] == original_channel
             for m in msgs
             if m.mirror_channel == mirror_channel
         ]
@@ -423,9 +408,7 @@ class InMemoryDatabase(Database):
         mirror_id: int,
         media_id: int,
     ) -> None:
-        msgs = self.__storage.get(
-            self.__build_message_key(original_id, original_channel), []
-        )
+        msgs = self.__storage.get((original_channel, original_id), [])
         for i, m in enumerate(msgs):
             if m.mirror_channel == mirror_channel and m.mirror_id == mirror_id:
                 msgs[i] = m._replace(source_media_id=media_id)
@@ -461,13 +444,7 @@ class InMemoryDatabase(Database):
         self: "InMemoryDatabase", mirror_channel: int
     ) -> None:
         for key in list(self.__storage.keys()):
-            kept = [
-                m for m in self.__storage[key] if m.mirror_channel != mirror_channel
-            ]
-            if kept:
-                self.__storage[key] = kept
-            else:
-                self.__storage.pop(key, None)
+            _keep(self.__storage, key, [m for m in self.__storage[key] if m.mirror_channel != mirror_channel])
 
     async def get_broadcast_sync(
         self: "InMemoryDatabase", source: int
@@ -475,11 +452,13 @@ class InMemoryDatabase(Database):
         return dict(self.__broadcast_sync.get(source, {}))
 
     async def set_broadcast_sync(
-        self: "InMemoryDatabase", source: int, message_id: int, edit_ts: Optional[int]
+        self: "InMemoryDatabase", source: int, edits: Dict[int, Optional[int]]
     ) -> None:
-        self.__broadcast_sync.setdefault(
+        bucket = self.__broadcast_sync.setdefault(
             source, LRUCache[int, Optional[int]](capacity=self.__capacity)
-        )[message_id] = edit_ts
+        )
+        for message_id, edit_ts in edits.items():
+            bucket[message_id] = edit_ts
 
     async def delete_broadcast_sync(
         self: "InMemoryDatabase", source: int, message_ids: List[int]
@@ -510,38 +489,16 @@ class InMemoryDatabase(Database):
         self: "InMemoryDatabase", before: int, sources: List[int], targets: List[int]
     ) -> None:
         for key in [k for k in self.__fingerprints if k[0] in targets]:
-            kept = [row for row in self.__fingerprints[key] if row[2] >= before or row[0] not in sources]
-            if kept:
-                self.__fingerprints[key] = kept
-            else:
-                del self.__fingerprints[key]
+            _keep(self.__fingerprints, key,
+                  [row for row in self.__fingerprints[key] if row[2] >= before or row[0] not in sources])
 
     async def forget_fingerprints(
         self: "InMemoryDatabase", target: int, topic: Optional[int], original_channel: int,
         original_ids: List[int],
     ) -> None:
         for key in [k for k in self.__fingerprints if k[:2] == (target, topic)]:
-            kept = [row for row in self.__fingerprints[key]
-                    if row[0] != original_channel or row[1] not in original_ids]
-            if kept:
-                self.__fingerprints[key] = kept
-            else:
-                del self.__fingerprints[key]
-
-    def __build_message_key(
-        self: "InMemoryDatabase", original_id: int, original_channel: int
-    ) -> str:
-        """
-        Builds message key from `original_id` and `original_channel` values
-
-        Args:
-            original_id (`int`): Original message ID
-            original_channel (`int`): Source channel ID
-
-        Returns:
-            str
-        """
-        return f"{original_channel}:{original_id}"
+            _keep(self.__fingerprints, key, [row for row in self.__fingerprints[key]
+                                             if row[0] != original_channel or row[1] not in original_ids])
 
 
 class PostgresDatabase(Database):
@@ -614,36 +571,6 @@ class PostgresDatabase(Database):
                 """,
                 entity,
             )
-
-    async def get_messages(
-        self: "PostgresDatabase", original_id: int, original_channel: int
-    ) -> List[MirrorMessage]:
-        """
-        Finds `MirrorMessage` objects with `original_id` and `original_channel` values
-
-        Args:
-            original_id (`int`): Original message ID
-            original_channel (`int`): Source channel ID
-
-        Returns:
-            List[MirrorMessage]
-        """
-        async with self.__pg_cursor() as cursor:
-            cursor.row_factory = class_row(MirrorMessage)
-            await cursor.execute(
-                """
-                SELECT original_id, original_channel, mirror_id, mirror_channel, mirror_topic_id, source_topic_id, source_media_id
-                FROM binding_id
-                WHERE original_channel = %s
-                AND original_id = %s
-                """,
-                (
-                    original_channel,
-                    original_id,
-                ),
-            )
-            rows = await cursor.fetchall()
-        return rows
 
     async def get_messages_batch(
         self: "PostgresDatabase", original_ids: List[int], original_channel: int
@@ -929,17 +856,17 @@ class PostgresDatabase(Database):
         return dict(rows)
 
     async def set_broadcast_sync(
-        self: "PostgresDatabase", source: int, message_id: int, edit_ts: Optional[int]
+        self: "PostgresDatabase", source: int, edits: Dict[int, Optional[int]]
     ) -> None:
         async with self.__pg_cursor() as cursor:
-            await cursor.execute(
+            await cursor.executemany(
                 """
                 INSERT INTO broadcast_sync (source_channel, message_id, synced_edit_ts)
                 VALUES (%s, %s, %s)
                 ON CONFLICT (source_channel, message_id)
                 DO UPDATE SET synced_edit_ts = EXCLUDED.synced_edit_ts
                 """,
-                (source, message_id, edit_ts),
+                [(source, message_id, edit_ts) for message_id, edit_ts in edits.items()],
             )
 
     async def seen_fingerprint(
@@ -1023,6 +950,5 @@ class PostgresDatabase(Database):
                 await self.connection_pool.check()
                 raise
             except errors.DatabaseError:
-                if con is not None:
-                    await con.rollback()
+                await con.rollback()
                 raise

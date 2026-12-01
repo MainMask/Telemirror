@@ -82,8 +82,7 @@ class FailedQueue:
         self._dirty = True
 
     def remove(self, chat: int, first_id: int) -> None:
-        if self._entries.pop(entry_id(chat, first_id), None) is not None:
-            self._dirty = True
+        self.drop(entry_id(chat, first_id))
 
     def drop(self, eid: str) -> None:
         if self._entries.pop(eid, None) is not None:

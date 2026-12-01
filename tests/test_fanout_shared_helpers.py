@@ -1,6 +1,6 @@
 """_restricted_content_blocks / _already_mirrored_skip / _resolve_reply_target:
 the fan-out logic new_message and new_album share (extracted to remove the
-~250-line duplication between them — see REVIEW.md)."""
+~250-line duplication between them)."""
 
 import logging
 from collections import Counter

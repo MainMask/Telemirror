@@ -58,6 +58,8 @@ class CopyEventMessage:
             for field in _MESSAGE_FIELDS
         })
         cloned._chat = message._chat
+        cloned._sender = message._sender
+        cloned._input_sender = message._input_sender
         cloned._client = message._client
         return cloned
 

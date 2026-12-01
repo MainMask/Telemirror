@@ -23,6 +23,20 @@ def test_admins_are_parsed_leniently():
     assert notify.parse_admins("111, 222;333,,bad") == [111, 222, 333]
 
 
+def test_admins_strict_refuses_a_bad_item():
+    with pytest.raises(ValueError, match="'bad'"):
+        notify.parse_admins("111,bad", strict=True)
+    assert notify.parse_admins(" 111 ;-222, ", strict=True) == [111, -222]
+
+
+def test_admins_take_what_int_takes():
+    """Regression: ``+123`` stopped the panel, ``--5`` crashed the lenient parse."""
+    assert notify.parse_admins("+123", strict=True) == [123]
+    assert notify.parse_admins("--5,²,7") == [7]
+    with pytest.raises(ValueError, match="'--5'"):
+        notify.parse_admins("--5", strict=True)
+
+
 def test_no_bot_no_notifier(_env):
     assert BotNotifier.from_env("live") is None
     _env["PANEL_BOT_TOKEN"] = "1:x"

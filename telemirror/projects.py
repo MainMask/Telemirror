@@ -120,16 +120,21 @@ def stats_path(key: str) -> Path:
     return PROJECTS_DIR / key / "stats.json"
 
 
+def atomic_write_text(path: Path, text: str) -> None:
+    """A temp file, then rename. The temp file is the writer's own (its pid):
+    ``chats.json`` has several writers (the mirror, check_access, the panel),
+    and two writing one temp file at once could rename the other's
+    half-written one into place."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
+
+
 def write_json(path: Path, data) -> None:
-    """Atomically (a temp file, then rename); nothing when the project's folder is gone.
-    The temp file is the writer's own (its pid): ``chats.json`` has several
-    writers (the mirror, check_access, the panel), and two writing one temp
-    file at once could rename the other's half-written one into place."""
+    """Atomically; nothing when the project's folder is gone."""
     if not path.parent.is_dir():
         return
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-    tmp.replace(path)
+    atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=1))
 
 
 def load_chat_names(key: str) -> Dict[int, str]:
@@ -182,11 +187,7 @@ def _save(project: Project) -> None:
     del data["key"]
     path = _file(project.key)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(
-        yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8"
-    )
-    os.replace(tmp, path)
+    atomic_write_text(path, yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
 
 
 def make_key(name: str, taken) -> str:
@@ -200,10 +201,14 @@ def make_key(name: str, taken) -> str:
     return key
 
 
+def _next_port(existing: List[Project]) -> int:
+    return max((p.port for p in existing), default=FIRST_PORT - 1) + 1
+
+
 def create_project(name: str, icon: str, session: str, config: Optional[str] = None) -> Project:
     existing = list_projects()
     key = make_key(name, {p.key for p in existing})
-    port = max([p.port for p in existing], default=FIRST_PORT - 1) + 1
+    port = _next_port(existing)
     project = Project(
         key=key, name=name, icon=icon, session=session,
         config=config or f"projects/{key}/mirror.config.yml", port=port,
@@ -272,7 +277,7 @@ def migrate() -> List[str]:
         if _file(key).exists() or not (REPO_DIR / config).exists():
             continue
         if port is None:
-            port = max([p.port for p in list_projects()], default=FIRST_PORT - 1) + 1
+            port = _next_port(list_projects())
         _save(Project(key, name, icon, session, config, port))
         done.append(f"project {key}: {config}, session {session}, port {port}")
     return done

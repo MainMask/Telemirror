@@ -31,9 +31,7 @@ def load() -> list:
 
 def _save(entries: list) -> None:
     _file().parent.mkdir(parents=True, exist_ok=True)
-    tmp = _file().with_suffix(".tmp")
-    tmp.write_text(json.dumps(entries), encoding="utf-8")
-    tmp.replace(_file())
+    projects.write_json(_file(), entries)
 
 
 async def start(sysd: Systemd, runtime: Runtime, project: Project, unit: str, restart: bool = False) -> list:
@@ -43,7 +41,7 @@ async def start(sysd: Systemd, runtime: Runtime, project: Project, unit: str, re
     them for good (disabled: a mirror runs until it's turned off, and two
     enabled on one session would clash on every boot). ``restart``: a running
     mirror is restarted (its project may have moved to a busy session)."""
-    holders = [(p, u) for p, u in await status.session_holders(sysd, project) if u != unit]
+    holders = await status.session_holders(sysd, project, besides=unit)
     mirror = unit == project.live_unit
     for p, u in holders:
         await (sysd.disable(u) if mirror and u == p.live_unit else sysd.stop(u))

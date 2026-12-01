@@ -1,19 +1,16 @@
-"""Phase 4 DRY cleanup: mirroring.py's Telemirror and telemirror.past's _run built
+"""Phase 4 DRY cleanup: the live mirror (telemirror.live) and telemirror.past's _run built
 almost identical TelegramClient instances (differing only in connection_retries/
 retry_delay) — build_telegram_client is the shared factory both now call."""
-
-from telethon.extensions import markdown as md_parser
 
 from telemirror.misc.telegram_client import build_telegram_client
 
 
-def test_sets_markdown_parse_mode():
+def test_has_no_parse_mode():
     client = build_telegram_client(
         "", 12345, "api_hash", connection_retries=5, retry_delay=1
     )
-    # `client.parse_mode = "markdown"` resolves to Telethon's markdown parser
-    # module internally — that resolution *is* the observable effect.
-    assert client.parse_mode is md_parser
+    # Telethon defaults to markdown; raw text must never be parsed as such.
+    assert client.parse_mode is None
 
 
 def test_forwards_flood_sleep_threshold_and_retry_policy():

@@ -1,7 +1,6 @@
 import asyncio
 import logging
 import os
-import tempfile
 from typing import Any, Optional, Type
 
 from telethon.tl import types
@@ -23,6 +22,7 @@ from ._media import (
     download_media_with_retry,
     downloaded_tempfile,
     reupload_errors,
+    temp_path,
 )
 from .base import FilterAction, FilterResult, MessageFilter
 
@@ -81,6 +81,8 @@ class WatermarkRemovalFilter(MessageFilter):
             stamp_watermark: true     # stamp my_watermark.png on everything
     """
 
+    mutates_content = True
+
     def __init__(
         self,
         channels: Optional[list[int]] = None,
@@ -132,55 +134,44 @@ class WatermarkRemovalFilter(MessageFilter):
                     ),
                     None,
                 )
-            max_duration = config.stamp_video_max_duration_s
-            max_encode_s = config.stamp_video_max_encode_s
-            est_encode_s = (
-                estimate_stamp_encode_s(
+            if video_attr is not None:
+                max_duration = config.stamp_video_max_duration_s
+                max_encode_s = config.stamp_video_max_encode_s
+                est_encode_s = estimate_stamp_encode_s(
                     video_attr.w or 0,
                     video_attr.h or 0,
                     video_attr.duration or 0,
                     config.stamp_video_encode_realtime_ratio,
                 )
-                if video_attr is not None
-                else 0.0
-            )
-            if video_attr is not None and doc.size > UPLOAD_LIMIT_BYTES:
-                logger.info(
-                    "WatermarkRemovalFilter: skipping %.2f GB video (chat_id=%s) — "
-                    "exceeds the ~2GB re-upload limit; forwarded as-is",
-                    doc.size / 1024**3,
-                    message.chat_id,
-                )
-            elif (
-                video_attr is not None
-                and max_duration > 0
-                and (video_attr.duration or 0) > max_duration
-            ):
-                logger.info(
-                    "WatermarkRemovalFilter: %.0fs video exceeds the %.0fs re-encode "
-                    "limit (chat_id=%s) — forwarded as-is without watermark",
-                    video_attr.duration,
-                    max_duration,
-                    message.chat_id,
-                )
-            elif (
-                video_attr is not None
-                and max_encode_s > 0
-                and est_encode_s > max_encode_s
-            ):
-                logger.info(
-                    "WatermarkRemovalFilter: %dx%d %.0fs video — predicted re-encode "
-                    "≈%.0fs over the %.0fs budget (chat_id=%s) — forwarded as-is "
-                    "without watermark",
-                    video_attr.w or 0,
-                    video_attr.h or 0,
-                    video_attr.duration or 0,
-                    est_encode_s,
-                    max_encode_s,
-                    message.chat_id,
-                )
-            elif video_attr is not None:
-                handle = await self._process_video(message, config, doc)
+                if doc.size > UPLOAD_LIMIT_BYTES:
+                    logger.info(
+                        "WatermarkRemovalFilter: skipping %.2f GB video (chat_id=%s) — "
+                        "exceeds the ~2GB re-upload limit; forwarded as-is",
+                        doc.size / 1024**3,
+                        message.chat_id,
+                    )
+                elif max_duration > 0 and (video_attr.duration or 0) > max_duration:
+                    logger.info(
+                        "WatermarkRemovalFilter: %.0fs video exceeds the %.0fs re-encode "
+                        "limit (chat_id=%s) — forwarded as-is without watermark",
+                        video_attr.duration,
+                        max_duration,
+                        message.chat_id,
+                    )
+                elif max_encode_s > 0 and est_encode_s > max_encode_s:
+                    logger.info(
+                        "WatermarkRemovalFilter: %dx%d %.0fs video — predicted re-encode "
+                        "≈%.0fs over the %.0fs budget (chat_id=%s) — forwarded as-is "
+                        "without watermark",
+                        video_attr.w or 0,
+                        video_attr.h or 0,
+                        video_attr.duration or 0,
+                        est_encode_s,
+                        max_encode_s,
+                        message.chat_id,
+                    )
+                else:
+                    handle = await self._process_video(message, config, doc)
         elif isinstance(
             message.media,
             (types.InputMediaUploadedPhoto, types.InputMediaUploadedDocument),
@@ -212,18 +203,15 @@ class WatermarkRemovalFilter(MessageFilter):
     ):
         """Return the re-uploaded file handle, or None on failure."""
         photo_bytes: bytes = await download_media_with_retry(message, file=bytes)
-        cleaned = (
-            await async_remove_watermark_from_image(photo_bytes, config)
-            if config.remove_watermark
-            else None
-        )
         output: Optional[bytes]
         if config.stamp_watermark:
+            # removal, when on, inside the stamp step: one decode and one encode
             output = await async_stamp_watermark_on_image(
-                cleaned if cleaned is not None else photo_bytes, config
+                photo_bytes, config, remove=config.remove_watermark
             )
         else:
-            output = cleaned  # nothing to re-upload unless removal changed it
+            # nothing to re-upload unless removal changed it
+            output = await async_remove_watermark_from_image(photo_bytes, config)
         if output is None:
             return None
         return await message._client.upload_file(output, file_name="photo.jpg")
@@ -241,35 +229,24 @@ class WatermarkRemovalFilter(MessageFilter):
         doc: types.Document,
     ):
         """Return the re-uploaded media, or None if nothing was produced."""
-        tmp_out = tmp_stamp = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                prefix="telemirror-tmp-", suffix=".mp4", delete=False
-            ) as f:
-                tmp_out = f.name
-            with tempfile.NamedTemporaryFile(
-                prefix="telemirror-tmp-", suffix=".mp4", delete=False
-            ) as f:
-                tmp_stamp = f.name
-
+        with temp_path(".mp4") as tmp_out:
             async with downloaded_tempfile(message, suffix=".mp4") as tmp_in:
                 semaphore = _get_video_encode_semaphore(config.max_concurrent_video_encodes)
                 async with semaphore:
-                    removed = (
-                        await async_remove_watermark_from_video(tmp_in, config, tmp_out)
-                        if config.remove_watermark
-                        else False
-                    )
-                    source_for_stamp = tmp_out if removed else tmp_in
-                    stamped = (
-                        await async_stamp_watermark_on_video(source_for_stamp, config, tmp_stamp)
+                    # removal, when on, inside the stamp's encode: one pass, not two
+                    produced = (
+                        await async_stamp_watermark_on_video(
+                            tmp_in, config, tmp_out, remove=config.remove_watermark
+                        )
                         if config.stamp_watermark
                         else False
                     )
+                    if not produced and config.remove_watermark:
+                        # no stamp (off, or it failed): the donor's watermark still goes
+                        produced = await async_remove_watermark_from_video(tmp_in, config, tmp_out)
 
-            upload_path = tmp_stamp if stamped else (tmp_out if removed else None)
-            if upload_path is not None:
-                handle = await message._client.upload_file(upload_path)
+            if produced:
+                handle = await message._client.upload_file(tmp_out)
                 # A bare upload handle carries no metadata, so Telethon's own
                 # attribute inference can't recover it — it would (re-)guess a
                 # generic DocumentAttributeVideo and never add
@@ -292,7 +269,3 @@ class WatermarkRemovalFilter(MessageFilter):
                     file=handle, mime_type="video/mp4", attributes=attributes
                 )
             return None
-        finally:
-            for p in (tmp_out, tmp_stamp):
-                if p and os.path.exists(p):
-                    os.unlink(p)

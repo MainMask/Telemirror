@@ -61,7 +61,8 @@ def _spies(monkeypatch, remove_result=None):
         calls["remove"] += 1
         return remove_result
 
-    async def _stamp(data, config):
+    async def _stamp(data, config, remove=False):
+        calls["remove"] += remove  # removal runs inside the stamp step
         calls["stamp"] += 1
         return b"stamped"
 
@@ -77,7 +78,8 @@ def _video_spies(monkeypatch, removed=False):
         calls["remove"] += 1
         return removed
 
-    async def _stamp(src, config, out):
+    async def _stamp(src, config, out, remove=False):
+        calls["remove"] += remove  # delogo runs inside the stamp's encode
         calls["stamp"] += 1
         return True
 

@@ -26,7 +26,7 @@ from ruamel.yaml.util import load_yaml_guess_indent
 
 from bot import settings
 from bot.configparse import ConfigError
-from telemirror.projects import REPO_DIR, Project
+from telemirror.projects import REPO_DIR, Project, atomic_write_text
 
 
 @dataclass(frozen=True)
@@ -35,25 +35,27 @@ class Snapshot:
     sha: str
     mtime: float
     data: Any  # ruamel CommentedMap
+    yaml: YAML  # the instance that loaded `data`, set up to dump it back
 
 
 # ── reading ─────────────────────────────────────────────────────────────────
 
 
-def _yaml_for(text: str) -> YAML:
-    """A round-trip YAML instance matching the file's own indentation style
+def _load_rt(text: str) -> tuple[YAML, Any]:
+    """Round-trip load ``text`` in one parse; returns the loaded data and a
+    YAML instance that dumps it in the file's own indentation style
     (indentless PyYAML dumps vs. the example's indented lists)."""
-    try:
-        _, indent, block_seq_indent = load_yaml_guess_indent(text)
-    except Exception:  # noqa: BLE001 - empty / odd file: fall back to defaults
-        indent, block_seq_indent = 2, 0
-    indent = indent or 2
-    offset = block_seq_indent or 0
     y = YAML()
     y.preserve_quotes = True
     y.width = 4096  # never re-wrap long format strings
+    try:
+        data, indent, block_seq_indent = load_yaml_guess_indent(text, yaml=y)
+    except Exception:  # noqa: BLE001 - empty / odd file: fall back to defaults
+        data, indent, block_seq_indent = y.load(text), 2, 0
+    indent = indent or 2
+    offset = block_seq_indent or 0
     y.indent(mapping=max(indent - offset, 2) if offset else indent, sequence=indent, offset=offset)
-    return y
+    return y, data
 
 
 def _dump(y: YAML, data: Any) -> str:
@@ -69,10 +71,10 @@ def sha(text: str) -> str:
 def load(project: Project) -> Snapshot:
     path = project.config_path
     text = path.read_text(encoding="utf-8")
-    data = _yaml_for(text).load(text)
+    y, data = _load_rt(text)
     if data is None:
         data = CommentedMap()
-    return Snapshot(text=text, sha=sha(text), mtime=path.stat().st_mtime, data=data)
+    return Snapshot(text=text, sha=sha(text), mtime=path.stat().st_mtime, data=data, yaml=y)
 
 
 # ── writing ─────────────────────────────────────────────────────────────────
@@ -153,7 +155,7 @@ class ConfigStore:
         self._validate = validator or validate
         self._lock = asyncio.Lock()
 
-    async def _write(self, project: Project, expected_sha: str, old_text: str, new_text: str) -> Snapshot:
+    async def _write(self, project: Project, expected_sha: str, old_text: str, new_text: str) -> None:
         """Validate ``new_text`` and swap it in; ``old_text`` becomes the .bak.
         Caller holds the lock."""
         error = await self._validate(project, new_text)
@@ -163,28 +165,28 @@ class ConfigStore:
         if sha(path.read_text(encoding="utf-8")) != expected_sha:
             raise ConfigError("changed_on_disk")
         backup_path(project).write_text(old_text, encoding="utf-8")
-        tmp = path.with_name(f".{path.name}.panel-tmp")
-        tmp.write_text(new_text, encoding="utf-8")
-        os.replace(tmp, path)
-        return load(project)
+        atomic_write_text(path, new_text)
 
-    async def update(self, project: Project, mutate: Callable[[Any], object]) -> Snapshot:
+    async def update(self, project: Project, mutate: Callable[[Any], object]) -> None:
         """Apply ``mutate`` to a fresh load of the file and write it back.
         Raises ConfigError on refusal; the file is then left untouched."""
         if not project.config_path.exists():
             raise ConfigError("read_only")
         async with self._lock:
-            snap = load(project)
-            y = _yaml_for(snap.text)
+            try:
+                snap = load(project)
+            except Exception as e:  # noqa: BLE001 - a hand-broken YAML: refuse, don't crash the handler
+                raise ConfigError("broken", f"{type(e).__name__}: {e}") from None
+            y = snap.yaml
             # The round-trip dump of the *untouched* document must mean the
             # same thing to PyYAML; otherwise this file uses something ruamel
             # can't rewrite faithfully — refuse instead of corrupting it.
             if pyyaml.safe_load(_dump(y, snap.data)) != pyyaml.safe_load(snap.text):
                 raise ConfigError("roundtrip")
             mutate(snap.data)
-            return await self._write(project, snap.sha, snap.text, _dump(y, snap.data))
+            await self._write(project, snap.sha, snap.text, _dump(y, snap.data))
 
-    async def replace_text(self, project: Project, text: str, expected_sha: Optional[str] = None) -> Snapshot:
+    async def replace_text(self, project: Project, text: str, expected_sha: Optional[str] = None) -> None:
         """Replace the whole file (an uploaded config). The current content
         becomes the .bak. ``expected_sha``: refuse if the file changed since."""
         if not project.config_path.exists():
@@ -194,14 +196,14 @@ class ConfigStore:
             current = project.config_path.read_text(encoding="utf-8")
             if expected_sha is not None and sha(current) != expected_sha:
                 raise ConfigError("changed_on_disk")
-            return await self._write(project, sha(current), current, text)
+            await self._write(project, sha(current), current, text)
 
-    async def restore_backup(self, project: Project) -> Snapshot:
+    async def restore_backup(self, project: Project) -> None:
         """Swap the file with its .bak (so a rollback is itself undoable)."""
         path = backup_path(project)
         if not path.exists():
             raise ConfigError("no_backup")
-        return await self.replace_text(project, path.read_text(encoding="utf-8"))
+        await self.replace_text(project, path.read_text(encoding="utf-8"))
 
 
 def text_diff(old: str, new: str, limit: int = 1500) -> tuple[str, bool]:

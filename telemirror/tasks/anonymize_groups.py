@@ -13,8 +13,6 @@ Usage:
     python -m telemirror.tasks.anonymize_groups --yes      # no prompt (the panel's task unit)
 """
 
-import argparse
-import asyncio
 import functools
 
 from telethon.errors import (
@@ -37,8 +35,7 @@ from telethon.tl.types import (
 
 from telemirror.account import open_account
 from telemirror.config import LOG_LEVEL
-from telemirror.misc.log_setup import setup_stdout_logger
-from telemirror.tasks._common import entity_type
+from telemirror.tasks._common import confirm, entity_type, run_task
 from telemirror.tasks._common import safe_call as _safe_call
 
 # EditAdmin/GetParticipant/toggles also fail with these when the account lacks the
@@ -112,10 +109,7 @@ async def apply_anonymous(client, me, admin_of, dry_run=False, assume_yes=False)
         return
 
     if not assume_yes:
-        answer = input(
-            f"\nActivate Remain Anonymous in {len(targets)} group(s)? [y/N]: "
-        ).strip().lower()
-        if answer != "y":
+        if not confirm(f"Activate Remain Anonymous in {len(targets)} group(s)?"):
             print("Skipped.")
             return
 
@@ -180,10 +174,7 @@ async def apply_hide_members(client, admin_of, dry_run=False, assume_yes=False):
         return
 
     if not assume_yes:
-        answer = input(
-            f"\nHide the member list in {len(targets)} group(s)? [y/N]: "
-        ).strip().lower()
-        if answer != "y":
+        if not confirm(f"Hide the member list in {len(targets)} group(s)?"):
             print("Skipped.")
             return
 
@@ -244,27 +235,8 @@ async def _run(logger, dry_run: bool, assume_yes: bool = False):
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(
-        prog="python -m telemirror.tasks.anonymize_groups",
-        description="Remain Anonymous + Hide Members in every supergroup the account admins"
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Only show the plan, without making real changes",
-    )
-    parser.add_argument(
-        "--yes",
-        action="store_true",
-        help="Don't ask for confirmation (non-interactive runs, e.g. the panel's task unit)",
-    )
-    args = parser.parse_args()
-
-    logger = setup_stdout_logger("anonymize_groups", LOG_LEVEL)
-    try:
-        asyncio.run(_run(logger, args.dry_run, args.yes))
-    except KeyboardInterrupt:
-        pass
+    run_task("anonymize_groups", "Remain Anonymous + Hide Members in every supergroup the account admins",
+             _run, LOG_LEVEL)
 
 
 if __name__ == "__main__":

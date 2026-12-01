@@ -2,11 +2,44 @@
 loop, forum topics, entity classification (the account connection is
 ``telemirror.account.open_account``)."""
 
+import argparse
 import asyncio
 import contextlib
+import logging
+from typing import Awaitable, Callable
 
-from telethon.errors import ChannelPrivateError, FloodWaitError
+from telethon.errors import ChannelPrivateError
 from telethon.tl.functions.messages import GetForumTopicsRequest
+
+from telemirror.misc.log_setup import setup_stdout_logger
+from telemirror.misc.telegram_client import FLOOD_ERRORS
+
+
+def run_task(
+    name: str,
+    description: str,
+    run: Callable[[logging.Logger, bool, bool], Awaitable[None]],
+    log_level: str,
+    dry_run_help: str = "Only show the plan, without making real changes",
+) -> None:
+    """``python -m telemirror.tasks.<name> [--dry-run] [--yes]``:
+    ``run(logger, dry_run, assume_yes)``, Ctrl-C a quiet exit."""
+    parser = argparse.ArgumentParser(prog=f"python -m telemirror.tasks.{name}", description=description)
+    parser.add_argument("--dry-run", action="store_true", help=dry_run_help)
+    parser.add_argument(
+        "--yes",
+        action="store_true",
+        help="Don't ask for confirmation (non-interactive runs, e.g. the panel's task unit)",
+    )
+    args = parser.parse_args()
+    logger = setup_stdout_logger(name, log_level)
+    with contextlib.suppress(KeyboardInterrupt):
+        asyncio.run(run(logger, args.dry_run, args.yes))
+
+
+def confirm(question: str) -> bool:
+    """A ``[y/N]`` prompt on stdin: True only for ``y``."""
+    return input(f"\n{question} [y/N] ").strip().lower() == "y"
 
 
 async def fetch_all_topics(client, peer) -> list:
@@ -73,7 +106,7 @@ async def safe_call(client, fn, *, skip_errors: tuple = (), max_retries: int = 2
             result = await fn()
             await asyncio.sleep(0.5)
             return result
-        except FloodWaitError as e:
+        except FLOOD_ERRORS as e:
             # the connection is fine: only transport errors below reconnect
             print(f"FloodWait: waiting {e.seconds}s...")
             await asyncio.sleep(e.seconds)

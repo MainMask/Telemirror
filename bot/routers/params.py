@@ -12,7 +12,6 @@ from aiogram.types import CallbackQuery, Message
 from bot import configedit, configparse, registry, status, texts
 from bot.callbacks import ActCB, NavCB
 from bot.configstore import ConfigStore
-from bot.keyboards.common import pick_kb
 from bot.registry import TITLES, title
 from bot.routers._common import input_kind, message_of, on_action, start_form
 from bot.screens import show, view
@@ -117,9 +116,8 @@ async def manage_view(message: Message, edit: bool, nav: NavCB, *, project: Proj
     more = (f"«{registry.COPYING}» — сразу для всех направлений проекта. Режим «{texts.MODES['forward']}» "
             f"нельзя включить, если общие фильтры меняют текст или картинки.\n"
             f"Служебное имя проекта: <code>{esc(project.key)}</code>")
-    hidden = () if info.writable else ("p_edits", "p_dels", "p_mode", "p_link", "p_dedup")
     await show(message, edit, "mng", project, body="\n".join(lines), more=more, note=note, titles=titles,
-               hidden=hidden, pg=nav.pg)
+               writable=info.writable, pg=nav.pg)
 
 
 @view("bc")
@@ -134,10 +132,9 @@ async def broadcast_view(message: Message, edit: bool, nav: NavCB, *, project: P
         *_later(data, ("broadcast_channel", "broadcast_targets"), info.names),
     ]
     body = "\n".join(lines) if info.writable else texts.unreadable(info)
-    hidden = () if info.writable else ("p_bc", "p_bct")
     more = ("Каждый пост канала-рассылки копируется во все ваши каналы проекта (или только в выбранные). "
             "Удобно для общих объявлений.")
-    await show(message, edit, "bc", project, body=body, more=more, note=note, hidden=hidden, pg=nav.pg)
+    await show(message, edit, "bc", project, body=body, more=more, note=note, writable=info.writable, pg=nav.pg)
 
 
 @on_action(router, *TOGGLES)
@@ -156,7 +153,7 @@ async def on_value(callback: CallbackQuery, callback_data: ActCB, project: Proje
     current = value_text(info.data, key, info.names)
     await start_form(callback, state, Input.value,
                      f"{head(title(callback_data.a))} — сейчас: {current}.\n\n{ASKS[key]}",
-                     _back(project, callback_data.a), markup=pick_kb() if key in CHAT_KEYS else None,
+                     _back(project, callback_data.a), chat=key in CHAT_KEYS,
                      data={"kind": "global", "p": project.key, "key": key, "a": callback_data.a})
 
 

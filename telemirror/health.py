@@ -10,12 +10,12 @@ alerts when systemd's restart counter climbs fast, or the unit is stuck.
 
 import json
 import logging
-import subprocess
 import sys
 from pathlib import Path
 
 from telemirror import alert
 from telemirror.misc.log_setup import setup_stdout_logger
+from telemirror.misc.systemctl import show as _show
 from telemirror.projects import list_projects
 
 logger = logging.getLogger("telemirror.health")
@@ -26,14 +26,6 @@ _FLAP_THRESHOLD = 3  # restarts since last check that count as flapping
 
 def _units() -> list:
     return [p.live_unit for p in list_projects()]
-
-
-def _show(unit: str, prop: str) -> str:
-    out = subprocess.run(
-        ["systemctl", "show", unit, "-p", prop, "--value"],
-        capture_output=True, text=True, timeout=10, check=False,
-    )
-    return out.stdout.strip()
 
 
 def _load_state() -> dict:
@@ -51,11 +43,12 @@ def _save_state(state: dict) -> None:
 
 
 def _check_unit(unit: str, prev: dict) -> tuple:
+    props = _show(unit, "NRestarts", "ActiveState")
     try:
-        nrestarts = int(_show(unit, "NRestarts") or 0)
+        nrestarts = int(props.get("NRestarts") or 0)
     except ValueError:
         nrestarts = 0
-    active = _show(unit, "ActiveState")
+    active = props.get("ActiveState", "")
     problems = []
 
     delta = nrestarts - prev.get("nrestarts", nrestarts)

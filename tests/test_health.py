@@ -19,7 +19,7 @@ def _wire(monkeypatch, tmp_path, props, prev=None):
         state.write_text(json.dumps({UNIT: prev}))
     monkeypatch.setattr(health, "_STATE", state)
     monkeypatch.setattr(health, "_units", lambda: [UNIT])
-    monkeypatch.setattr(health, "_show", lambda unit, p: str(props.get(p, "")))
+    monkeypatch.setattr(health, "_show", lambda unit, *ps: {p: str(props[p]) for p in ps if p in props})
     return state
 
 
@@ -131,7 +131,7 @@ def test_each_project_unit_is_checked_on_its_own(monkeypatch, tmp_path):
     }
     monkeypatch.setattr(health, "_STATE", state)
     monkeypatch.setattr(health, "_units", lambda: list(props))
-    monkeypatch.setattr(health, "_show", lambda unit, p: props[unit][p])
+    monkeypatch.setattr(health, "_show", lambda unit, *ps: {p: props[unit][p] for p in ps})
     found = health.check()
     assert [unit for unit, _ in found] == ["telemirror@b.service"]
     assert json.loads(state.read_text())["telemirror@b.service"]["nrestarts"] == 9

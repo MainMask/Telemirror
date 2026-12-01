@@ -275,7 +275,7 @@ def test_a_post_the_history_walk_skipped_is_not_deleted():
     by id, and only the really gone one loses its mirrors."""
     db = run(InMemoryDatabase())
     for mid in (1, 2, 3):
-        run(db.set_broadcast_sync(BC, mid, None))
+        run(db.set_broadcast_sync(BC, {mid: None}))
     m, _ = _mirroring(db, [])
     client = FakeClient([_msg(1)], exists=[_msg(2)])  # 2 skipped by the walk, 3 deleted
     run(m._sync_broadcast_channel(client))

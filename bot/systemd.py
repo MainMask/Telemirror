@@ -6,12 +6,13 @@ input does. ``Runner`` is injectable so tests never call systemd.
 """
 
 import asyncio
+import functools
 import shutil
 from dataclasses import dataclass
 from typing import Awaitable, Callable, Optional, Sequence
 
 from bot import settings
-from telemirror.projects import list_projects
+from telemirror.projects import ProjectError, load_project
 
 Runner = Callable[[Sequence[str]], Awaitable[tuple[int, str]]]
 
@@ -114,8 +115,18 @@ def parse_show(output: str) -> UnitState:
     )
 
 
-def _check(unit: str) -> str:
-    if unit not in settings.TIMERS and not any(unit in p.units for p in list_projects()):
+def _check(unit: str, load: Optional[Callable] = None) -> str:
+    """Only the panel's own units reach systemctl: a timer, or one of the units
+    of the project the name points to (only that project's file is read, by
+    ``load``: ``load_project`` by default)."""
+    if unit in settings.TIMERS:
+        return unit
+    key = unit.partition("@")[2].removesuffix(".service")
+    try:
+        managed = "/" not in key and key not in ("", ".", "..") and unit in (load or load_project)(key).units
+    except ProjectError:
+        managed = False
+    if not managed:
         raise ValueError(f"unit {unit!r} is not managed by the panel")
     return unit
 
@@ -127,15 +138,24 @@ class Systemd:
 
     async def show(self, unit: str) -> Optional[UnitState]:
         """None when systemd isn't there (e.g. a dev machine)."""
-        if not self.available:
-            return None
-        argv = ["systemctl", "show", _check(unit), "--timestamp=unix"]
+        return (await self.show_many([unit]))[0]
+
+    async def show_many(self, units: Sequence[str]) -> list[Optional[UnitState]]:
+        """``show`` of several units in one ``systemctl`` call — its blocks come
+        back in argument order, a blank line apart (each project's file read once)."""
+        if not self.available or not units:
+            return [None] * len(units)
+        load = functools.cache(load_project)
+        argv = ["systemctl", "show", *(_check(unit, load) for unit in units), "--timestamp=unix"]
         for prop in _SHOW_PROPS:
             argv += ["-p", prop]
         rc, out = await self._run(argv)
         if rc != 0:
             raise SystemdError(out.strip() or f"systemctl show exited {rc}")
-        return parse_show(out)
+        blocks = out.strip("\n").split("\n\n")
+        if len(blocks) != len(units):
+            raise SystemdError(f"systemctl show: {len(blocks)} blocks for {len(units)} units")
+        return [parse_show(block) for block in blocks]
 
     async def _control(self, verb: str, unit: str, *extra: str) -> None:
         if not self.available:

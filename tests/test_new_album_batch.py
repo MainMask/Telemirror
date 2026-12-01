@@ -1,5 +1,5 @@
 """new_album shares new_message's tracking/flush contract (see
-test_new_message_batch.py) via `EventProcessor._make_flush_inserted`:
+test_new_message_batch.py) via `_fan_out`'s `flush_inserted`:
 sent rows are buffered and flushed per target, a failed flush is logged and
 left queued for a later retry instead of raising, and a flood/MediaDownloadError
 on a later target still flushes rows already earned by targets processed

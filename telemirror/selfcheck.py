@@ -30,6 +30,7 @@ import psycopg
 from decouple import AutoConfig
 
 from telemirror import projects
+from telemirror.misc import systemctl
 from telemirror.misc.dsn import build_dsn
 from telemirror.misc.jsession import load_jsession
 from telemirror.notify import parse_admins
@@ -65,11 +66,7 @@ class Check:
 
 
 def _show(unit: str, *props: str) -> Dict[str, str]:
-    out = subprocess.run(
-        ["systemctl", "show", unit, *(f"-p{p}" for p in props)],
-        capture_output=True, text=True, timeout=TIMEOUT_SEC, check=False,
-    ).stdout
-    return dict(line.partition("=")[::2] for line in out.splitlines() if "=" in line)
+    return systemctl.show(unit, *props, timeout=TIMEOUT_SEC)
 
 
 def _get(url: str) -> tuple:
@@ -106,8 +103,11 @@ def check_env() -> List[Check]:
     out = []
     if not _env("PANEL_BOT_TOKEN", default=""):
         out.append(Check(FAIL, "PANEL_BOT_TOKEN", "не задан в .env: панели и уведомлений не будет"))
-    if not parse_admins(_env("PANEL_ADMIN_IDS", default="")):
-        out.append(Check(FAIL, "PANEL_ADMIN_IDS", "не задан в .env: уведомления некому отправлять"))
+    try:
+        if not parse_admins(_env("PANEL_ADMIN_IDS", default=""), strict=True):
+            out.append(Check(FAIL, "PANEL_ADMIN_IDS", "не задан в .env: уведомления некому отправлять"))
+    except ValueError as e:
+        out.append(Check(FAIL, "PANEL_ADMIN_IDS", f"{e}: панель не запустится"))
     return out
 
 

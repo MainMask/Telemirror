@@ -167,33 +167,39 @@ def _with_pace(value: dict, old: Any) -> CommentedMap:
     return pm
 
 
+def _histories(data: Any) -> list:
+    """``past_mode`` of each direction with a history."""
+    return [d["past_mode"] for d in directions(data) if isinstance(d.get("past_mode"), dict) and d["past_mode"]]
+
+
 def replay_delays(data: Any) -> list:
     """``past_mode.send_delay`` of each direction with a history (None = default)."""
-    return [d["past_mode"].get("send_delay") for d in directions(data)
-            if isinstance(d.get("past_mode"), dict) and d["past_mode"]]
+    return [pm.get("send_delay") for pm in _histories(data)]
+
+
+def _set_on_histories(data: Any, key: str, value: Any) -> int:
+    """``past_mode[key]`` for every direction with a history; None removes it.
+    Returns how many directions it touched."""
+    histories = _histories(data)
+    if not histories:
+        raise ConfigError("no_history")
+    for pm in histories:
+        if value is None:
+            pm.pop(key, None)
+        else:
+            pm[key] = _copy(value)
+    return len(histories)
 
 
 def set_replay_delay(data: Any, value: Optional[float]) -> int:
     """The replay's pause for every direction with a history; None removes it
     (telemirror.config's default then). Returns how many directions it touched."""
-    touched = 0
-    for d in directions(data):
-        pm = d.get("past_mode")
-        if isinstance(pm, dict) and pm:
-            if value is None:
-                pm.pop("send_delay", None)
-            else:
-                pm["send_delay"] = value
-            touched += 1
-    if not touched:
-        raise ConfigError("no_history")
-    return touched
+    return _set_on_histories(data, "send_delay", value)
 
 
 def replay_paces(data: Any) -> list:
     """``past_mode.drip`` of each direction with a history (None = all at once)."""
-    return [d["past_mode"].get("drip") for d in directions(data)
-            if isinstance(d.get("past_mode"), dict) and d["past_mode"]]
+    return [pm.get("drip") for pm in _histories(data)]
 
 
 def pace_key(value: Any) -> str:
@@ -204,18 +210,7 @@ def pace_key(value: Any) -> str:
 def set_replay_pace(data: Any, value: Optional[dict]) -> int:
     """«N постов за M минут» for every direction with a history; None — all
     at once again. Returns how many directions it touched."""
-    touched = 0
-    for d in directions(data):
-        pm = d.get("past_mode")
-        if isinstance(pm, dict) and pm:
-            if value is None:
-                pm.pop("drip", None)
-            else:
-                pm["drip"] = CommentedMap(value)
-            touched += 1
-    if not touched:
-        raise ConfigError("no_history")
-    return touched
+    return _set_on_histories(data, "drip", value)
 
 
 def _shared_pace(data: Any) -> dict:
@@ -407,9 +402,7 @@ def add_filter(data: Any, index: int, dfp: str, name: str, items: Optional[list]
         raise ConfigError("bad_filter", name)
     copied = False
     if index >= 0:
-        dirs = data.get("directions") or []
-        if not 0 <= index < len(dirs) or fingerprint(dirs[index]) != dfp:
-            raise ConfigError("stale")
+        direction_at(data, index, dfp)
     owner = _owner(data, index)
     if not owner.get("filters"):
         base = data.get("filters") if index >= 0 else None

@@ -143,3 +143,21 @@ def test_an_edit_among_a_channels_first_posts_asks_for_existing_ids_only():
     f = ForwardFormatFilter(format="{message_text}\n\nvia Donor")
     _, res = run(f._process_message(_edited_item(3, _Client({3: (5, ""), 4: (5, "")})), events.MessageEdited.Event))
     assert min(asked) == 1 and res.message == "\n\nvia Donor"
+
+
+def test_one_edit_asks_once_for_all_its_targets():
+    """The filter is shared by a direction's targets: an edit runs it once per
+    mirror, but the source album is looked up once."""
+    calls = []
+
+    class _Client(_AlbumClient):
+        async def get_messages(self, chat, ids):
+            calls.append(1)
+            return await super().get_messages(chat, ids)
+
+    f = ForwardFormatFilter(format="{message_text}\n\nvia Donor")
+    client = _Client({10: (5, ""), 11: (5, "")})
+    for _ in range(3):
+        _, res = run(f._process_message(_edited_item(10, client), events.MessageEdited.Event))
+        assert res.message == "\n\nvia Donor"
+    assert len(calls) == 1

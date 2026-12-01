@@ -1,5 +1,5 @@
 """Sign-off regression tests for telemirror/mirroring.py covering fixes from
-earlier review passes that lacked a dedicated test (see REVIEW.md)."""
+earlier review passes that lacked a dedicated test."""
 
 import logging
 from types import SimpleNamespace
@@ -9,7 +9,7 @@ from telethon.tl import types
 import telemirror.mirroring as mirroring
 from telemirror.directions import DirectionConfig
 from telemirror.messagefilters import EmptyMessageFilter
-from telemirror.mirroring import EventHandlers, EventProcessor
+from telemirror.mirroring import EventProcessor
 from telemirror.storage import InMemoryDatabase
 from tests.conftest import make_message, run
 
@@ -54,21 +54,3 @@ def test_restricted_saving_source_is_skipped(monkeypatch, caplog):
     assert sent == []
     assert run(db.get_messages(msg.id, SOURCE)) == []
     assert any("restricted saving content" in r.message for r in caplog.records)
-
-
-def test_event_message_link_handles_deleted_event():
-    """MessageDeleted events fall to the else branch (pass 4: elif -> else,
-    removed the unbound-variable path)."""
-
-    class FakeClient:
-        def add_event_handler(self, *a, **kw):
-            pass
-
-    handlers = EventHandlers(
-        client=FakeClient(), chats=[SOURCE], processor=object()
-    )
-    fake_event = SimpleNamespace(chat_id=-1001234567890, deleted_id=42)
-
-    link = handlers.event_message_link(fake_event)
-
-    assert link == mirroring.private_message_link(-1001234567890, 42)

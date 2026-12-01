@@ -69,7 +69,7 @@ def test_edit_message_refreshes_stale_file_reference_and_retries():
 
     # First attempt failed with the stale reference, refetched the source
     # message, and retried once with the fresh media.
-    assert client.get_messages_calls == [(SOURCE, 1)]
+    assert client.get_messages_calls == [(SOURCE, [1])]
     assert len(client.edit_attempts) == 2
     assert client.edit_attempts[0].document.file_reference == b"stale-reference"
     assert client.edit_attempts[1].document.file_reference == b"fresh-reference"
@@ -116,7 +116,7 @@ def test_edit_message_reuses_refreshed_reference_across_fan_out_targets():
     # Only the first target's edit hit the stale reference and refetched;
     # the second target's filtered copy was already built from the refreshed
     # `message.media`, so its single edit attempt succeeds outright.
-    assert client.get_messages_calls == [(SOURCE, 1)]
+    assert client.get_messages_calls == [(SOURCE, [1])]
     assert len(client.edit_attempts) == 3
     assert client.edit_attempts[0].document.file_reference == b"stale-reference"
     assert client.edit_attempts[1].document.file_reference == b"fresh-reference"

@@ -56,6 +56,13 @@ def test_env_keys(dotenv):
     assert selfcheck.check_env() == []
 
 
+def test_a_bad_admin_id_is_reported(dotenv):
+    """The panel refuses to start on it — the check must not call it fine."""
+    dotenv.update(PANEL_BOT_TOKEN="1:x", PANEL_ADMIN_IDS="12, 3x4")
+    [check] = selfcheck.check_env()
+    assert check.status == FAIL and "'3x4'" in check.hint
+
+
 def test_bot_token(dotenv, monkeypatch):
     assert selfcheck.check_bot() == []  # no token: check_env says it
     dotenv["PANEL_BOT_TOKEN"] = "1:secret"

@@ -9,17 +9,11 @@ import sys
 from contextlib import asynccontextmanager
 from typing import AsyncIterator, Optional, Tuple
 
-from telethon import TelegramClient, utils
+from telethon import TelegramClient
 
 from telemirror import config
 from telemirror.misc.session_lock import SessionBusy, lock_session
-from telemirror.misc.telegram_client import build_telegram_client, connect_with_timeout
-
-NOT_AUTHORIZED = (
-    "Not authorized. Sign in again (python -m telemirror.login, or 👤 Аккаунты in the "
-    "panel) and give the project the new session."
-)
-
+from telemirror.misc.telegram_client import build_telegram_client, connect_with_timeout, logged_in
 
 @asynccontextmanager
 async def open_account(
@@ -52,11 +46,6 @@ async def open_account(
         client.flood_sleep_threshold = flood_sleep_threshold
     try:
         await connect_with_timeout(client)
-        me = await client.get_me()
-        if me is None:
-            raise RuntimeError(NOT_AUTHORIZED)
-        at_username = f" (@{me.username})" if getattr(me, "username", None) else ""
-        logger.info(f"Logged in as {utils.get_display_name(me)}{at_username}")
-        yield client, me
+        yield client, await logged_in(client, logger)
     finally:
         await client.disconnect()

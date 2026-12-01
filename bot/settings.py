@@ -11,28 +11,14 @@ from zoneinfo import ZoneInfo
 
 from decouple import config as _env
 
-
-def parse_admin_ids(raw: str) -> frozenset[int]:
-    """``"123, 456"`` → ``{123, 456}``. Raises ValueError on a non-integer item."""
-    ids = set()
-    for item in raw.replace(";", ",").split(","):
-        item = item.strip()
-        if not item:
-            continue
-        try:
-            ids.add(int(item))
-        except ValueError:
-            raise ValueError(
-                f"PANEL_ADMIN_IDS: expected comma-separated Telegram user ids, got {item!r}"
-            ) from None
-    return frozenset(ids)
+from telemirror.notify import parse_admins
 
 
 # The admins' clock: dates they type (⏪ 📅 С даты…) and every time the panel shows.
 TIMEZONE = ZoneInfo("Europe/Moscow")
 
 BOT_TOKEN: str = _env("PANEL_BOT_TOKEN", default="")
-ADMIN_IDS: frozenset[int] = parse_admin_ids(_env("PANEL_ADMIN_IDS", default=""))
+ADMIN_IDS: frozenset[int] = frozenset(parse_admins(_env("PANEL_ADMIN_IDS", default=""), strict=True))
 LOG_LEVEL: str = _env("LOG_LEVEL", default="INFO").upper()
 
 # ── systemd (deploy/systemd) ─────────────────────────────────────────────────

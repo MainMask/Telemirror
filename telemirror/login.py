@@ -10,11 +10,10 @@ as a project's account in the panel (👤 Аккаунт), or set SESSION_FILE i
 
 import argparse
 import asyncio
+import functools
 import getpass
 import importlib
-import shutil
 import sys
-import tempfile
 from pathlib import Path
 
 from telemirror.misc import session_import
@@ -42,26 +41,22 @@ def sign_in() -> str:
 
 def import_account(source: Path) -> str:
     """The one account in ``source`` (a folder, a ZIP or a .session), checked and saved."""
-    with tempfile.TemporaryDirectory(prefix="session-import-") as tmp:
-        if source.is_dir():
-            root = str(source)
-        elif source.suffix.lower() == ".zip":
-            session_import.unpack(source.read_bytes(), tmp)
-            root = tmp
-        elif source.suffix.lower() == ".session":
-            for path in (source, source.with_suffix(".json")):
-                if path.exists():
-                    shutil.copy(path, tmp)
-            root = tmp
-        else:
-            raise session_import.SessionImportError("нужна папка, ZIP или файл .session")
-        passcode = None
-        while True:
-            try:
-                saved = asyncio.run(session_import.import_folder(root, SESSIONS_DIR, passcode))
-                return str(saved.relative_to(REPO_DIR))
-            except session_import.NeedPasscode as e:
-                passcode = getpass.getpass(f"{e}. Telegram Desktop passcode: ")
+    suffix = source.suffix.lower()
+    if source.is_dir():
+        run = functools.partial(session_import.import_folder, str(source), SESSIONS_DIR)
+    elif suffix in (".zip", ".session"):
+        paths = [source, source.with_suffix(".json")] if suffix == ".session" else [source]
+        files = {p.name: p.read_bytes() for p in paths if p.exists()}
+        run = functools.partial(session_import.import_files, files, SESSIONS_DIR)
+    else:
+        raise session_import.SessionImportError("нужна папка, ZIP или файл .session")
+    passcode = None
+    while True:
+        try:
+            saved = asyncio.run(run(passcode))
+            return str(saved.relative_to(REPO_DIR))
+        except session_import.NeedPasscode as e:
+            passcode = getpass.getpass(f"{e}. Telegram Desktop passcode: ")
 
 
 def main() -> None:

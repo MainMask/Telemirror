@@ -13,7 +13,6 @@ Warning: uses the same session as the main service.
 """
 
 import asyncio
-import json
 import logging
 import time
 from typing import Dict, Optional, Set
@@ -28,7 +27,7 @@ from telemirror.config import (
     TELEMIRROR_PROJECT,
 )
 from telemirror.misc.log_setup import setup_stdout_logger
-from telemirror.projects import access_report_path, save_chat_names
+from telemirror.projects import access_report_path, save_chat_names, write_json
 from telemirror.tasks._common import safe_call
 
 POST_ROLES = ("target",)  # the account must post in these (and see the rest)
@@ -93,10 +92,7 @@ async def _run(logger: logging.Logger) -> dict:
     logger.info(f"Checked {len(rows)} chat(s): {len(rows) - bad} OK, {bad} with problems.")
     report = {"at": time.time(), "chats": rows}
     if TELEMIRROR_PROJECT:
-        path = access_report_path(TELEMIRROR_PROJECT)
-        tmp = path.with_name(f".{path.name}.tmp")
-        tmp.write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
-        tmp.replace(path)
+        write_json(access_report_path(TELEMIRROR_PROJECT), report)
         save_chat_names(TELEMIRROR_PROJECT, {row["id"]: row["title"] for row in rows if row["title"]})
     return report
 

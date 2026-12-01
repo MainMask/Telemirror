@@ -19,8 +19,9 @@ from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 from bot import settings, status, texts
 from bot.callbacks import ActCB, NavCB
 from bot.configparse import ConfigError
-from bot.keyboards.common import back_kb, cancel_kb, confirm_kb
-from bot.registry import YES
+from bot.keyboards.common import back_kb, cancel_kb, confirm_kb, pick_kb
+from bot.registry import WRITES, YES
+from bot.screens import send
 from bot.states import Confirm, leave_form
 from bot.systemd import Systemd
 from telemirror.projects import Project, save_chat_names
@@ -56,11 +57,25 @@ def with_project(factory: type[CallbackData]):
 
 
 def on_action(router: Router, *actions: str):
-    """Register the handler for these registry actions (ActCB.a)."""
+    """Register the handler for these registry actions (ActCB.a). A ``writes``
+    button tapped while its project's config can't be written is refused here."""
     HANDLED.update(actions)
+    writes = WRITES.intersection(actions)
 
     def register(handler):
-        router.callback_query(ActCB.filter(F.a.in_(set(actions))))(with_project(ActCB)(handler))
+        guarded = handler
+        if writes:
+            @functools.wraps(handler)  # aiogram passes the handler's own parameters
+            async def guarded(callback: CallbackQuery, *args, **kwargs):
+                data = ActCB.unpack(callback.data or "")
+                project = status.find(data.p) if data.a in writes else None
+                if project is not None and not (info := status.project_info(project)).writable:
+                    await stale_tap(callback, texts.config_error("read_only") if info.missing
+                                    else texts.CONFIG_BROKEN)
+                    return None
+                return await handler(callback, *args, **kwargs)
+
+        router.callback_query(ActCB.filter(F.a.in_(set(actions))))(with_project(ActCB)(guarded))
         return handler
 
     return register
@@ -149,16 +164,20 @@ async def start_form(
     markup: Optional[InlineKeyboardMarkup] = None,
     data: Optional[dict] = None,
     choice: bool = False,
+    chat: bool = False,
 ) -> None:
     """The chat at ``step`` (a form before it left), ``data`` kept for the next
     steps, ``origin`` — where ✖️ Отмена and /cancel return. The prompt (``text``,
     HTML, starting with the form's title in bold) with ✖️ Отмена under its own
     buttons: for typed input a new message (the screen stays above); ``choice``
-    (a step answered only by buttons) in the screen's place."""
+    (a step answered only by buttons) in the screen's place. ``chat``: the
+    answer is a channel — 📇 to pick one, a forwarded post taken as its channel."""
     await callback.answer()
     await leave_form(callback.from_user.id, state)
     await state.set_state(step)
-    await state.update_data(origin=origin.pack(), **(data or {}))
+    if chat:
+        markup = pick_kb(markup)
+    await state.update_data(origin=origin.pack(), chat=chat, **(data or {}))
     if choice:
         await message_of(callback).edit_text(text, reply_markup=cancel_kb(step.state, markup))
         return
@@ -187,7 +206,7 @@ async def end_form(message: Message, state: FSMContext, text: str, edit: bool = 
     back = await origin_of(state)
     await leave_form(message.chat.id, state)
     kb = back_kb(back) if back else None
-    await (message.edit_text if edit else message.answer)(text, reply_markup=kb)
+    await send(message, edit)(text, reply_markup=kb)
 
 
 async def retry(message: Message, error: ConfigError) -> None:

@@ -22,6 +22,7 @@ class Button:
     hint: str  # what it does: one line next to it in the screen's message
     group: str = ""  # a subheading on its screen: its buttons together, under it (screens.screen_text)
     style: str = ""  # DANGER for what can't be undone (its colour, Bot API 9.4)
+    writes: bool = False  # changes the config: hidden (screens.show) and refused (on_action) while it can't be written
 
 
 @dataclass(frozen=True)
@@ -108,19 +109,19 @@ SCREENS = {s.id: s for s in (
         Button("restart", "🔁 Перезапустить", "применить сделанные изменения"),
     ), refresh=True, project=True),
     Screen("dirs", DIRECTIONS, "из каких каналов в какие копировать", "card", buttons=(
-        Button("dir_add", "➕ Добавить", "новое направление: источник → куда копировать"),
+        Button("dir_add", "➕ Добавить", "новое направление: источник → куда копировать", writes=True),
         Button("dir_find", "🔎 Найти", "по названию канала или его ID"),
     ), project=True, paged=True),
     Screen("dir", DIRECTION, "одно направление: откуда и куда", "dirs", buttons=(
-        Button("dir_src", "📨 Откуда", "каналы, из которых берутся посты"),
-        Button("dir_dst", "🎯 Куда", "каналы, в которые посты копируются"),
-        Button("dir_delay", "⏱ Пауза между отправками", "сколько секунд ждать между отправками"),
-        Button("dir_del", "🗑 Удалить направление", "убрать это направление", style=DANGER),
+        Button("dir_src", "📨 Откуда", "каналы, из которых берутся посты", writes=True),
+        Button("dir_dst", "🎯 Куда", "каналы, в которые посты копируются", writes=True),
+        Button("dir_delay", "⏱ Пауза между отправками", "сколько секунд ждать между отправками", writes=True),
+        Button("dir_del", "🗑 Удалить направление", "убрать это направление", style=DANGER, writes=True),
     ), project=True),
     Screen("dflt", DIR_FILTERS, "свой список фильтров вместо общих", "dir", project=True),
     Screen("bc", BROADCAST, "канал, посты которого копируются во все ваши каналы", "dirs", buttons=(
-        Button("p_bc", "📢 Рассылать из канала", "какой канал рассылать"),
-        Button("p_bct", "📬 Куда рассылать", "если не во все ваши каналы"),
+        Button("p_bc", "📢 Рассылать из канала", "какой канал рассылать", writes=True),
+        Button("p_bct", "📬 Куда рассылать", "если не во все ваши каналы", writes=True),
     ), project=True),
     Screen("flt", FILTERS, "что не копировать и что менять в постах", "card", project=True),
     Screen("fv", FILTER, "настройки одного фильтра", "flt", project=True),
@@ -128,9 +129,9 @@ SCREENS = {s.id: s for s in (
         Button("rpl_start", "▶️ Начать копирование", "новые посты на это время подождут", START),
         Button("rpl_stop", "⏸ Приостановить", "в следующий раз продолжит с того же места", START),
         Button("rpl_restart", "🔁 Перезапустить зеркало", "чтобы новый темп начал действовать", START),
-        Button("rpl_hist", "📜 Что копировать", "все старые посты, последние N, с даты или ничего", WHAT),
-        Button("rpl_delay", "⏱ Пауза для старых постов", "сколько секунд ждать между старыми постами", WHAT),
-        Button("rpl_pace", "🐢 Темп", "сразу или порциями: N постов за M минут, зеркало не останавливается", WHAT),
+        Button("rpl_hist", "📜 Что копировать", "все старые посты, последние N, с даты или ничего", WHAT, writes=True),
+        Button("rpl_delay", "⏱ Пауза для старых постов", "сколько секунд ждать между старыми постами", WHAT, writes=True),
+        Button("rpl_pace", "🐢 Темп", "сразу или порциями: N постов за M минут, зеркало не останавливается", WHAT, writes=True),
     ), refresh=True, project=True),
     Screen("mnt", MAINTENANCE, "разовые действия с вашими каналами: проверить доступ, перенести закрепы, очистить", "card",
            project=True),
@@ -163,12 +164,12 @@ SCREENS = {s.id: s for s in (
         Button("fail_clear", "🧽 Очистить список", "забыть эти посты, не копируя"),
     ), refresh=True, project=True, paged=True),
     Screen("mng", MANAGE, "как копировать посты и сам проект: имя, аккаунт, удаление", "card", buttons=(
-        Button("p_edits", "✏️ Повторять правки", "исправили пост в источнике — исправить и копию", COPYING),
-        Button("p_dels", "✂️ Повторять удаления", "удалили пост в источнике — удалить и копию", COPYING),
-        Button("p_mode", "↔️ Как публиковать", "копия от имени вашего канала или пересылка «Переслано из»", COPYING),
-        Button("p_link", "🔗 Запасная ссылка", "вместо ссылки на пост источника, если его копии у вас нет", COPYING),
+        Button("p_edits", "✏️ Повторять правки", "исправили пост в источнике — исправить и копию", COPYING, writes=True),
+        Button("p_dels", "✂️ Повторять удаления", "удалили пост в источнике — удалить и копию", COPYING, writes=True),
+        Button("p_mode", "↔️ Как публиковать", "копия от имени вашего канала или пересылка «Переслано из»", COPYING, writes=True),
+        Button("p_link", "🔗 Запасная ссылка", "вместо ссылки на пост источника, если его копии у вас нет", COPYING, writes=True),
         Button("p_dedup", "🧬 Без дублей", "не копировать в канал пост, который уже пришёл в него из "
-                                            "другого источника", COPYING),
+                                            "другого источника", COPYING, writes=True),
         Button("rename", "🏷 Переименовать", "новое имя проекта", PROJECT),
         Button("icon", "🎨 Значок", "эмодзи перед именем", PROJECT),
         Button("account", "👤 Аккаунт", "от чьего имени копируются посты", PROJECT),
@@ -228,6 +229,7 @@ LABEL_STYLES = {YES: SUCCESS, YES_DELETE: DANGER, TITLES["done"]: SUCCESS, TITLE
 MAIN_MENU = tuple(s.title for s in SCREENS.values() if not s.parent)
 BY_TITLE = {s.title: s for s in SCREENS.values() if not s.parent}
 ACTIONS = {b.action: (s.id, b) for s in SCREENS.values() for b in s.buttons}
+WRITES = frozenset(action for action, (_, b) in ACTIONS.items() if b.writes)
 
 # One emoji = one meaning across the bot: labels sharing an emoji share their
 # first word's root (📁 Проекты / 📁 Проект, 🗑 Удалить / 🗑 Да, удалить) —

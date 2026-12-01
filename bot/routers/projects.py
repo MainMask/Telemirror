@@ -52,15 +52,14 @@ async def projects_view(message: Message, edit: bool, nav: NavCB, *, sysd: Syste
     found = projects.list_projects()
     page = nav.pg % pages(len(found), settings.PAGE_SIZE)
     items = []
-    for p in found:
-        st = await status.unit_state(sysd, p.live_unit)
-        info = status.project_info(p)
-        count = len(info.directions) if info.readable else texts.UNKNOWN
-        active = st.active if st else None
-        items.append(button(
-            f"{project_label(p)} · {texts.state_icon(active)} {texts.mirror_state(active)} · 🔀 {count}",
-            NavCB(s="card", p=p.key, pg=page),
-        ))
+    states = await status.unit_states(sysd, [p.live_unit for p in found])
+    for n, (p, st) in enumerate(zip(found, states, strict=True)):
+        label = f"{project_label(p)} · {_units.state_text(p, p.live_unit, st)}"
+        # paged_rows shows one page: only its projects' configs are read
+        if page * settings.PAGE_SIZE <= n < (page + 1) * settings.PAGE_SIZE:
+            info = status.project_info(p)
+            label += f" · 🔀 {len(info.directions) if info.readable else texts.UNKNOWN}"
+        items.append(button(label, NavCB(s="card", p=p.key, pg=page)))
     about = "Проект — это одно зеркало: из каких каналов в какие копировать посты и от имени какого аккаунта."
     # the first time it is said, later folded
     body = f"Проектов: <b>{len(found)}</b>." if found else f"Проектов пока нет. {about} Создайте первый: {title('new')}."
@@ -78,7 +77,7 @@ async def card_view(message: Message, edit: bool, nav: NavCB, *, project: Projec
     st = await status.unit_state(sysd, project.live_unit)
     active = st.active if st else None
     running = bool(st and st.running)
-    pending = bool(info.snapshot and running and st and st.since and info.snapshot.mtime > st.since)
+    pending = info.newer_than(st)
     lines = [
         f"{texts.state_icon(active)} Копирование: <b>{texts.mirror_state(active)}</b>"
         + (f" · с {texts.fmt_ts(st.since)}" if st and st.since and running else ""),
@@ -222,7 +221,7 @@ async def on_new_icon_typed(message: Message, state: FSMContext) -> None:
 
 
 @router.callback_query(StateFilter(NewProject.icon, Input.value), ChoiceCB.filter(F.scope == "icon"))
-async def on_icon_button(callback: CallbackQuery, callback_data: ChoiceCB, state: FSMContext) -> None:
+async def on_icon_button(callback: CallbackQuery, callback_data: ChoiceCB, state: FSMContext, deps: dict) -> None:
     data = await state.get_data()
     in_manage = await state.get_state() == Input.value.state
     if callback_data.value not in ICONS or (in_manage and data.get("kind") != "icon"):
@@ -231,14 +230,9 @@ async def on_icon_button(callback: CallbackQuery, callback_data: ChoiceCB, state
     await callback.answer()
     await message_of(callback).edit_reply_markup(reply_markup=None)
     if in_manage:
-        await _set_icon(message_of(callback), state, data["p"], callback_data.value)
+        await _set_icon(message_of(callback), state, data["p"], callback_data.value, deps)
     else:
         await _new_icon(message_of(callback), state, callback_data.value)
-
-
-@router.message(NewProject.account)
-async def on_new_account_typed(message: Message) -> None:
-    await message.answer(texts.USE_BUTTONS)
 
 
 # ── ⚙️ Настройки проекта: name, icon, account, deletion ──────────────────────
@@ -275,17 +269,18 @@ async def on_icon(callback: CallbackQuery, project: Project, state: FSMContext) 
 
 
 @input_kind("icon")
-async def set_icon(message: Message, state: FSMContext, raw: str, data: dict, project: Project, **_) -> None:
+async def set_icon(message: Message, state: FSMContext, raw: str, data: dict, project: Project, deps: dict,
+                   **_) -> None:
     if problem := icon_problem(raw):
         await message.answer(f"Не подходит: {problem}. Выберите значок выше или пришлите другой:")
         return
-    await _set_icon(message, state, project.key, raw)
+    await _set_icon(message, state, project.key, raw, deps)
 
 
-async def _set_icon(message: Message, state: FSMContext, key: str, icon: str) -> None:
+async def _set_icon(message: Message, state: FSMContext, key: str, icon: str, deps: dict) -> None:
     await leave_form(message.chat.id, state)
     project = projects.update_project(key, icon=icon)
-    await open_screen(_manage(project), message, False, {}, note=f"✅ Новый значок: {esc(project_label(project))}.")
+    await open_screen(_manage(project), message, False, deps, note=f"✅ Новый значок: {esc(project_label(project))}.")
 
 
 @on_action(router, "account")

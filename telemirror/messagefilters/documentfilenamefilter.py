@@ -53,6 +53,9 @@ class DocumentFilenameFilter(MessageFilter):
         remove (list[str]): substrings stripped from the filename.
     """
 
+    mutates_content = True
+    consumes_media = True
+
     def __init__(
         self, suffix: str = "", remove: Optional[list[str]] = None
     ) -> None:

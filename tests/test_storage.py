@@ -248,8 +248,8 @@ def test_delete_bindings_for_mirror_only_named_channel():
 
 def test_broadcast_sync_get_returns_copy_and_delete_works():
     db = run(InMemoryDatabase())
-    run(db.set_broadcast_sync(SRC, 1, None))
-    run(db.set_broadcast_sync(SRC, 2, 1700000000))
+    run(db.set_broadcast_sync(SRC, {1: None}))
+    run(db.set_broadcast_sync(SRC, {2: 1700000000}))
 
     snapshot = run(db.get_broadcast_sync(SRC))
     assert snapshot == {1: None, 2: 1700000000}
@@ -276,6 +276,6 @@ def test_memory_broadcast_sync_is_bounded():
     memory it must not grow without bound over a long run."""
     db = run(InMemoryDatabase(max_capacity=10))
     for mid in range(100):
-        run(db.set_broadcast_sync(-1009, mid, None))
+        run(db.set_broadcast_sync(-1009, {mid: None}))
     synced = run(db.get_broadcast_sync(-1009))
     assert len(synced) <= 10 and 99 in synced

@@ -81,9 +81,12 @@ class FakeSystemd:
     async def __call__(self, argv):
         self.calls.append(list(argv))
         if argv[:2] == ["systemctl", "show"]:
-            active = self.states.get(argv[2], "inactive")
-            sub = "running" if active == "active" else "dead"
-            return 0, SHOW.format(active=active, sub=sub, result="success")
+            blocks = []
+            for unit in argv[2:argv.index("--timestamp=unix")]:
+                active = self.states.get(unit, "inactive")
+                sub = "running" if active == "active" else "dead"
+                blocks.append(SHOW.format(active=active, sub=sub, result="success"))
+            return 0, "\n".join(blocks)
         if argv[0] == "journalctl":
             return 0, self.journal
         return 0, ""

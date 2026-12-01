@@ -7,7 +7,8 @@ from typing import Any, Callable, Coroutine, Optional
 
 from aiohttp import web
 
-from telemirror.mirroring import Telemirror
+from telemirror.mirroring import Mirroring
+from telemirror.misc.telegram_client import build_telegram_client
 from telemirror.notify import BotNotifier
 from telemirror.misc.log_setup import setup_stdout_logger
 from telemirror.misc.session_lock import SessionBusy, lock_session
@@ -75,18 +76,26 @@ async def run_telemirror(
 
     try:
         notifier = BotNotifier.from_env(project_key, "live")
-        telemirror = Telemirror(
-            api_id=api_id,
-            api_hash=api_hash,
-            session_string=session_string,
+        # connection_retries=1000 keeps auto-reconnecting through a long outage
+        # instead of exiting; the watchdog (Mirroring.WATCHDOG_DISCONNECT_GRACE_SEC)
+        # is what bounds how long we wait before a fresh-process restart.
+        client = build_telegram_client(
+            session_string,
+            api_id,
+            api_hash,
+            device_model=api_device_model,
+            system_version=api_system_version,
+            app_version=api_app_version,
+            lang_pack=api_lang_pack,
+            system_lang_code=api_system_lang_code,
+            connection_retries=1000,
+            retry_delay=5,
+        )
+        mirroring = Mirroring(
             chat_mapping=chat_mapping,
             database=database,
+            client=client,
             logger=logger,
-            api_device_model=api_device_model,
-            api_system_version=api_system_version,
-            api_app_version=api_app_version,
-            api_lang_pack=api_lang_pack,
-            api_system_lang_code=api_system_lang_code,
             broadcast_channel=broadcast_channel,
             notifier=notifier,
             chat_names_key=project_key,
@@ -95,7 +104,7 @@ async def run_telemirror(
             if history else None,
         )
         cancel_on_sigterm()
-        await telemirror.run()
+        await mirroring.run()
     except asyncio.CancelledError:
         pass
     finally:

@@ -131,7 +131,7 @@ def _encode_video_message(doc_id):
 
 
 def _tracking_stamp(monkeypatch, state):
-    async def _stamp(src, config, out):
+    async def _stamp(src, config, out, remove=False):
         state["in_flight"] += 1
         state["max_seen"] = max(state["max_seen"], state["in_flight"])
         await asyncio.sleep(0.01)
@@ -356,3 +356,104 @@ def test_a_watermark_box_at_the_frame_edge_skips_ffmpeg(monkeypatch):
     # no dilation: x stays 1919 — nothing of the box fits before the frame's last column
     assert remove_watermark_from_video("in.mp4", WatermarkConfig(inpaint_dilate_px=0), "out.mp4") is False
     assert "cmd" not in seen
+
+
+# ── removal inside the stamp's encode ───────────────────────────────────────
+
+
+def _record_runs(monkeypatch, codes):
+    runs = []
+
+    def _fake_run(cmd, timeout, cancel=None):
+        runs.append(cmd[cmd.index("-filter_complex") + 1])
+        return codes[len(runs) - 1], b""
+
+    monkeypatch.setattr(processor.cv2, "VideoCapture", _Cap)
+    monkeypatch.setattr(processor, "_run_ffmpeg", _fake_run)
+    monkeypatch.setattr(processor, "_delogo_filter", lambda path, config: ("delogo=x=1:y=1:w=9:h=9", 120.0))
+    return runs
+
+
+def test_remove_and_stamp_is_one_encode(monkeypatch):
+    runs = _record_runs(monkeypatch, [0])
+    assert stamp_watermark_on_video("in.mp4", WatermarkConfig(), "out.mp4", remove=True) is True
+    assert len(runs) == 1
+    assert runs[0].startswith("[0:v]delogo=x=1:y=1:w=9:h=9[v];") and "[v][wm]overlay=" in runs[0]
+
+
+def test_a_failed_combined_encode_still_stamps(monkeypatch):
+    runs = _record_runs(monkeypatch, [1, 0])
+    assert stamp_watermark_on_video("in.mp4", WatermarkConfig(), "out.mp4", remove=True) is True
+    assert len(runs) == 2 and "delogo" not in runs[1] and "[0:v][wm]overlay=" in runs[1]
+
+
+def test_stamp_alone_skips_detection(monkeypatch):
+    runs = _record_runs(monkeypatch, [0])
+    monkeypatch.setattr(processor, "_delogo_filter", lambda *a: pytest.fail("detection ran"))
+    assert stamp_watermark_on_video("in.mp4", WatermarkConfig(), "out.mp4") is True
+    assert len(runs) == 1
+
+
+def test_remove_and_stamp_photo_stamps_the_inpainted_image(monkeypatch, tmp_path):
+    import io
+
+    from PIL import Image
+
+    stamp = tmp_path / "wm.png"
+    Image.new("RGBA", (10, 10), (255, 255, 255, 255)).save(stamp)
+    monkeypatch.setattr(processor, "_inpaint", lambda data, config: Image.new("RGB", (100, 80), (0, 255, 0)))
+    out = processor.stamp_watermark_on_image(b"not an image", WatermarkConfig(stamp_watermark_path=str(stamp)),
+                                              remove=True)
+    assert Image.open(io.BytesIO(out)).size == (100, 80)  # the inpainted image, never the raw bytes
+
+
+def _delogo_found(monkeypatch, codes):
+    """A watermark found; each encode returns the next of ``codes``."""
+    calls = []
+
+    def _fake_run(cmd, timeout, cancel=None):
+        calls.append(cmd)
+        return codes[len(calls) - 1], b"err"
+
+    monkeypatch.setattr(processor.cv2, "VideoCapture", _Cap)
+    monkeypatch.setattr(processor, "_run_ffmpeg", _fake_run)
+    monkeypatch.setattr(processor, "_delogo_filter", lambda path, config: ("delogo=x=1:y=1:w=9:h=9", 120.0))
+    return calls
+
+
+def test_an_encode_killed_from_outside_still_gets_the_stamp_alone_retry(monkeypatch):
+    """Regression: an OOM-killed ffmpeg (-9, as from SIGKILL) was taken for a
+    cancellation — no stamp-only retry, nothing logged."""
+    calls = _delogo_found(monkeypatch, [-9, 0])
+    assert stamp_watermark_on_video("in.mp4", WatermarkConfig(), "out.mp4", remove=True) is True
+    assert len(calls) == 2 and "delogo" not in " ".join(calls[1])
+
+
+def test_a_cancelled_encode_isnt_retried(monkeypatch):
+    import threading
+
+    calls = _delogo_found(monkeypatch, [-9, 0])
+    cancel = threading.Event()
+    cancel.set()
+    assert stamp_watermark_on_video("in.mp4", WatermarkConfig(), "out.mp4", cancel, remove=True) is False
+    assert len(calls) == 1
+
+
+def test_a_failed_stamp_still_removes_the_donors_watermark(monkeypatch):
+    """Regression: with remove + stamp on, a stamp that failed sent the video
+    with the donor's watermark — removal ran only inside the stamp's encode."""
+    removed = []
+
+    async def _stamp(src, config, out, remove=False):
+        return False
+
+    async def _remove(src, config, out):
+        removed.append(src)
+        return True
+
+    monkeypatch.setattr(wf, "async_stamp_watermark_on_video", _stamp)
+    monkeypatch.setattr(wf, "async_remove_watermark_from_video", _remove)
+    f = wf.WatermarkRemovalFilter(remove_watermark=True)
+    msg = _encode_video_message(3)
+    media = run(f._process_video(msg, f._config, msg.media.document))
+    assert removed and media.file == "HANDLE"

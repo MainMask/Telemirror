@@ -15,14 +15,8 @@ from decouple import AutoConfig
 
 from telemirror.messagefilters import (
     CompositeMessageFilter,
-    DocumentFilenameFilter,
     EmptyMessageFilter,
-    ForwardFormatFilter,
-    KeywordReplaceFilter,
     MessageFilter,
-    RestrictSavingContentBypassFilter,
-    StripFooterFilter,
-    UrlMessageFilter,
     WatermarkRemovalFilter,
 )
 from telemirror import messagefilters
@@ -82,24 +76,20 @@ def _validate_bool(value, key: str, context: str) -> bool:
     return value
 
 
-def _validate_number(value, key: str, context: str, minimum: float = 0, whole: bool = False):
-    """A quoted ``"1"`` passed and failed only later, when the mirror used it."""
+def _validate_number(value, key: str, context: str, minimum: float = 0, whole: bool = False,
+                     above: bool = False):
+    """A quoted ``"1"`` passed and failed only later, when the mirror used it.
+    ``above``: ``minimum`` itself is refused too."""
     kinds = int if whole else (int, float)
-    if isinstance(value, bool) or not isinstance(value, kinds) or not math.isfinite(value) or value < minimum:
+    if isinstance(value, bool) or not isinstance(value, kinds) or not math.isfinite(value) \
+            or value < minimum or (above and value == minimum):
         kind = "a whole number" if whole else "a number"
-        raise ValueError(f"{context}: {key} must be {kind} ≥ {minimum}, got {value!r}")
+        raise ValueError(f"{context}: {key} must be {kind} {'>' if above else '≥'} {minimum}, got {value!r}")
     return value
 
 
-_CONTENT_MUTATING_FILTERS = (
-    WatermarkRemovalFilter,
-    DocumentFilenameFilter,
-    RestrictSavingContentBypassFilter,
-    UrlMessageFilter,
-    KeywordReplaceFilter,
-    ForwardFormatFilter,
-    StripFooterFilter,
-)
+def _flat(filters: MessageFilter) -> list:
+    return filters.filters if isinstance(filters, CompositeMessageFilter) else [filters]
 
 
 def _validate_forward_filters(filters: MessageFilter, mode: str, context: str) -> None:
@@ -109,8 +99,8 @@ def _validate_forward_filters(filters: MessageFilter, mode: str, context: str) -
     text/entities) would be computed and then silently discarded."""
     if mode != "forward":
         return
-    flat = filters.filters if isinstance(filters, CompositeMessageFilter) else [filters]
-    offending = {type(f).__name__ for f in flat if isinstance(f, _CONTENT_MUTATING_FILTERS)}
+    flat = _flat(filters)
+    offending = {type(f).__name__ for f in flat if f.mutates_content}
     if offending:
         raise ValueError(
             f"{context}: mode 'forward' can't carry filters that mutate content "
@@ -118,9 +108,6 @@ def _validate_forward_filters(filters: MessageFilter, mode: str, context: str) -
             f"the pristine original, so their output would be silently discarded "
             f"and the work wasted. Use mode: copy, or drop these filters here."
         )
-
-
-_MEDIA_CONSUMING_FILTERS = (RestrictSavingContentBypassFilter, DocumentFilenameFilter)
 
 
 def _validate_watermark_filter_order(
@@ -136,10 +123,10 @@ def _validate_watermark_filter_order(
     multiple `from:` sources reuses the same filter list for each of them,
     and a channel-scoped instance that never touches `source` is not a real
     hazard for it, regardless of ordering."""
-    flat = filters.filters if isinstance(filters, CompositeMessageFilter) else [filters]
+    flat = _flat(filters)
     seen_consuming = None
     for f in flat:
-        if isinstance(f, _MEDIA_CONSUMING_FILTERS) and seen_consuming is None:
+        if f.consumes_media and seen_consuming is None:
             seen_consuming = type(f).__name__
         elif (
             isinstance(f, WatermarkRemovalFilter)
@@ -400,19 +387,11 @@ def _drip_interval(drip, context: str = "past_mode") -> Optional[float]:
     if drip is None:
         return None
     if isinstance(drip, dict) and set(drip) == {"seconds"}:
-        seconds = drip["seconds"]
-        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds) \
-                or seconds <= 0:
-            raise ValueError(f"{context}.drip.seconds: expected a number > 0, got {seconds!r}")
-        return seconds
+        return _validate_number(drip["seconds"], "seconds", f"{context}.drip", above=True)
     if not isinstance(drip, dict) or set(drip) != {"posts", "minutes"}:
         raise ValueError(f"{context}.drip: expected {{posts: N, minutes: M}} or {{seconds: S}}, got {drip!r}")
-    posts, minutes = drip["posts"], drip["minutes"]
-    if isinstance(posts, bool) or not isinstance(posts, int) or posts < 1:
-        raise ValueError(f"{context}.drip.posts: expected a whole number ≥ 1, got {posts!r}")
-    if isinstance(minutes, bool) or not isinstance(minutes, (int, float)) or not math.isfinite(minutes) \
-            or minutes <= 0:
-        raise ValueError(f"{context}.drip.minutes: expected a number > 0, got {minutes!r}")
+    posts = _validate_number(drip["posts"], "posts", f"{context}.drip", minimum=1, whole=True)
+    minutes = _validate_number(drip["minutes"], "minutes", f"{context}.drip", above=True)
     return minutes * 60 / posts
 
 
@@ -438,43 +417,44 @@ for direction in yaml_config["directions"]:
 
         for target in targets:
             target, target_topic_id = _parse_chat_topic(target)
+            ctx = f"{source}->{target}"
 
             _direction_mode = _validate_mode(
                 direction.get("mode", yaml_config.get("mode", "copy")),
-                f"{source}->{target}",
+                ctx,
             )
             _validate_forward_filters(
-                _direction_filters, _direction_mode, f"{source}->{target}"
+                _direction_filters, _direction_mode, ctx
             )
             _validate_watermark_filter_order(
-                _direction_filters, source, f"{source}->{target}"
+                _direction_filters, source, ctx
             )
 
             CHAT_MAPPING.setdefault(source, {}).setdefault(target, []).append(
                 DirectionConfig(
                     disable_delete=_validate_bool(
                         direction.get("disable_delete", yaml_config.get("disable_delete", False)),
-                        "disable_delete", f"{source}->{target}",
+                        "disable_delete", ctx,
                     ),
                     disable_edit=_validate_bool(
                         direction.get("disable_edit", yaml_config.get("disable_edit", False)),
-                        "disable_edit", f"{source}->{target}",
+                        "disable_edit", ctx,
                     ),
                     filters=_direction_filters,
                     from_topic_id=source_topic_id,
                     to_topic_id=target_topic_id,
                     mode=_direction_mode,
-                    past_mode=build_past_mode(direction.get("past_mode"), f"{source}->{target}"),
+                    past_mode=build_past_mode(direction.get("past_mode"), ctx),
                     send_delay=_validate_number(
-                        direction.get("send_delay", _LIVE_SEND_DELAY), "send_delay", f"{source}->{target}"
+                        direction.get("send_delay", _LIVE_SEND_DELAY), "send_delay", ctx
                     ),
                     fallback_link_url=_validate_link(
                         direction.get("fallback_link_url", yaml_config.get("fallback_link_url")),
-                        f"{source}->{target}",
+                        ctx,
                     ),
                     dedup_hours=_validate_dedup_hours(
                         direction.get("dedup_hours", yaml_config.get("dedup_hours", 0)),
-                        f"{source}->{target}",
+                        ctx,
                     ),
                 )
             )

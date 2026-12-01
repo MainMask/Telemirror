@@ -617,6 +617,34 @@ def test_edit_links_pass_rewrites_cross_message_link(monkeypatch):
     assert ents[0].url == private_message_link(TGT, 907)
 
 
+def test_edit_links_pass_retries_a_username_a_transient_error_failed():
+    """Regression: the pair's one link cache kept the empty answer of a failed
+    username lookup — every later post with that URL got the fallback too."""
+    from telemirror.misc.links import private_message_link
+
+    db = run(InMemoryDatabase())
+    run(db.insert_batch([MirrorMessage(i, SRC, 900 + i, TGT) for i in (7, 10, 11)]))
+
+    def linking(mid):
+        return types.Message(id=mid, peer_id=types.PeerChannel(1), message="link", entities=[
+            types.MessageEntityTextUrl(offset=0, length=4, url="https://t.me/donor/7")])
+
+    class Flaky(_EditFakeClient):
+        lookups = 0
+
+        async def get_entity(self, username):
+            self.lookups += 1
+            if self.lookups == 1:
+                raise ConnectionError("Cannot send requests while disconnected")
+            return types.PeerChannel(1111111111)  # SRC
+
+    client = Flaky([linking(10), linking(11)])
+    run(past_mode._edit_links_pass(
+        client, db, {(SRC, TGT): [_cfg(PastModeConfig(full_history=True, send_delay=0))]}, _LOG))
+    assert client.lookups == 2
+    assert [ents[0].url for _e, _m, _t, ents in client.edits] == [private_message_link(TGT, 907)]
+
+
 def test_edit_links_pass_says_when_telegram_didnt_give_the_posts():
     """A drip runs it again next start then (its links aren't left for good)."""
     db = run(InMemoryDatabase())
@@ -765,7 +793,7 @@ def test_edit_links_pass_fixes_every_mirror_of_a_multi_topic_source_message():
     """A source message mirrored into TGT via more than one topic-scoped
     config shares one `original_id` across several `MirrorMessage` rows
     (`binding_id` has no topic column — multi-topic-per-pair replay is a
-    supported feature, see REVIEW.md Batch C). Keying the lookup dict by
+    supported feature). Keying the lookup dict by
     `original_id` alone (pre-fix) collapsed those rows to one, so only one
     topic's mirror ever got its broken link fixed; the other kept it stale
     forever (this pass is best-effort, run-once)."""

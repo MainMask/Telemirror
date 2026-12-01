@@ -35,6 +35,9 @@ class RestrictSavingContentBypassFilter(MessageFilter):
     subject to this restriction and is passed through unchanged.
     """
 
+    mutates_content = True
+    consumes_media = True
+
     def __init__(self) -> None:
         # Re-send one re-upload to all fan-out targets (keyed by source id).
         self._cache = ReuploadCache()

@@ -482,6 +482,19 @@ def test_a_project_without_its_config_file_is_not_started(env):
     assert not any("enable" in c for c in env.fake.calls)
 
 
+def test_write_buttons_are_hidden_and_refused_without_the_config_file(env):
+    """A ``writes`` button (registry) is left off a screen while the config can't
+    be written, and a stale tap of one is refused before its handler runs."""
+    env.live.config_path.unlink()
+    env.feed(callback_update(NavCB(s="mng", p=env.live.key).pack()))
+    assert not any(label.startswith("✏️ Повторять правки") for label in env.labels())
+    assert any(label.startswith("🏷 Переименовать") for label in env.labels())
+    for action in ("p_edits", "dir_add", "rpl_hist"):
+        env.feed(callback_update(ActCB(a=action, p=env.live.key).pack()))
+        answer = env.session.of(AnswerCallbackQuery)[-1]
+        assert answer.text.endswith("Файл настроек проекта не найден — менять нечего.")
+
+
 def test_stop_needs_a_fresh_confirmation(env, monkeypatch):
     _open_card(env)
     env.press("⏹ Остановить")
@@ -2028,3 +2041,13 @@ def test_a_prompt_that_failed_to_send_leaves_the_step_its_data():
         return await state.get_data()
 
     assert run(scenario()) == {"source": -100, "targets": []}
+
+
+def test_a_forwarded_post_is_no_channel_where_a_link_is_asked(env):
+    """Only a prompt that takes a channel turns a forwarded post into its id."""
+    _open_card(env)
+    env.press("⚙️ Настройки проекта")
+    env.press("🔗 Запасная ссылка")
+    env.feed(forwarded_update(-1009999999999, "Объявления"))
+    assert "-1009999999999" not in env.last_text()  # the refusal quotes the post's text, not an id
+    assert "пост из канала" in env.last_text()

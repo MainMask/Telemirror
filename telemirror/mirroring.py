@@ -1,11 +1,12 @@
 import asyncio
 import collections
+import functools
 import logging
 import re
 import time
 from collections import Counter
 from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator, Awaitable, Callable, Coroutine, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, AsyncIterator, Awaitable, Callable, Coroutine, Dict, List, Optional, Set, Tuple
 
 from telethon import TelegramClient, errors, events, utils
 from telethon.tl import types
@@ -31,9 +32,11 @@ from telemirror.misc.links import private_message_link
 from telemirror.misc.lrucache import LRUCache
 from telemirror.misc.message_groups import iter_message_groups
 from telemirror.misc.telegram_client import (
-    build_telegram_client,
+    FLOOD_ERRORS,
     cancel_and_await,
     connect_with_timeout,
+    is_collapsed_server_error,
+    logged_in,
 )
 from telemirror.misc.topics import topic_id_of
 from telemirror.mixins import CopyEventMessage, UpdateEntitiesParams
@@ -88,11 +91,14 @@ class _DedupTurn:
         self.users = 0
 
 
-# Returned by an `on_caption_too_long` hook passed to
-# `_send_with_reference_refresh` to say "already fully handled (including
-# config.send_delay) — the caller should just move on to the next target,
-# without tracking a message or sleeping again."
-_CAPTION_SPLIT_HANDLED = object()
+# Telegram's caption limit for an account without Premium, in UTF-16 code
+# units (not Python codepoints — an emoji-heavy caption can be <=1024 Python
+# chars while still exceeding it: surrogate pairs).
+CAPTION_LIMIT = 1024
+
+
+def caption_too_long(text: str) -> bool:
+    return len(utils.add_surrogate(text)) > CAPTION_LIMIT
 
 
 # What a re-uploading filter puts into `message.media` (`upload_file` handles,
@@ -116,15 +122,6 @@ def _keep_filter_uploads(
         old if isinstance(old, _FILTER_UPLOAD_TYPES) else new
         for old, new in zip(files, fresh, strict=True)
     ]
-
-
-def _resolve_logger(logger: Optional[Union[str, logging.Logger]]) -> logging.Logger:
-    """Normalizes a `str` name / `Logger` / `None` constructor arg into a `Logger`."""
-    if isinstance(logger, str):
-        return logging.getLogger(logger)
-    if isinstance(logger, logging.Logger):
-        return logger
-    return logging.getLogger(__name__)
 
 
 class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
@@ -210,10 +207,7 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
             for key in keys:
                 bucket = self._fanout_inflight.get(key)
                 if bucket is not None:
-                    try:
-                        bucket.remove(done_future)
-                    except ValueError:
-                        pass
+                    bucket.remove(done_future)
                     if not bucket:
                         self._fanout_inflight.pop(key, None)
             done_future.set_result(None)
@@ -292,13 +286,11 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
 
     @staticmethod
     def __handle_exceptions(fn):
-        from functools import wraps
-
-        @wraps(fn)
+        @functools.wraps(fn)
         async def wrapper(self: "EventProcessor", *args, **kw):
             try:
                 return await fn(self, *args, **kw)
-            except (errors.FloodWaitError, errors.FloodPremiumWaitError, MediaDownloadError):
+            except (*FLOOD_ERRORS, MediaDownloadError):
                 # >threshold FloodWait, or (past_mode only, via strict_media_mode)
                 # a media download that outlived its retries: reach past_mode's
                 # retry wrapper so the checkpoint isn't advanced past the message.
@@ -491,10 +483,8 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
             except (
                 errors.UsernameNotOccupiedError, errors.UsernameInvalidError, ValueError,
             ) as e:
-                if isinstance(e, ValueError) and "unsuccessful" in str(e):
-                    # Telethon's collapsed retries of a server error ("Request
-                    # was unsuccessful N time(s)", see download_media_with_retry):
-                    # transient, not a missing username — use the fallback.
+                if is_collapsed_server_error(e):
+                    # Transient, not a missing username — use the fallback.
                     self._logger.debug(
                         f"[Link rewrite]: couldn't resolve @{username}, fallback "
                         f"link used: {type(e).__name__}: {e}"
@@ -511,7 +501,7 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
                     f"{type(e).__name__}: {e}"
                 )
                 return None
-            except (errors.FloodWaitError, errors.FloodPremiumWaitError) as e:
+            except FLOOD_ERRORS as e:
                 # Transient: it may well be a mirrored donor — don't show its
                 # link, use the fallback.
                 self._logger.warning(
@@ -800,6 +790,36 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
             for key, mm in self._unambiguous_mirror_per_channel(mirrors).items()
         }
 
+    async def _refetch_media(
+        self: "EventProcessor",
+        chat_id: int,
+        ids: List[int],
+        source_link: str,
+        what: str,
+        failed: Callable[[str, str], None],
+    ) -> Optional[List[types.TypeMessageMedia]]:
+        """After a ``FileReferenceExpiredError``: the source messages' fresh
+        media (one per id), or None once ``failed(log line, reason)`` said why
+        there is none — the refetch failed, or a source post is gone or lost
+        its media. ``what``: the log line's start. Flood errors propagate."""
+        try:
+            fresh_media = await fetch_fresh_media(self._client, chat_id, ids)
+        except FLOOD_ERRORS:
+            raise
+        except Exception as e:
+            failed(
+                f"{what}. FileReferenceExpiredError: refetch failed. {type(e).__name__}: {e}",
+                f"{type(e).__name__}: {e}",
+            )
+            return None
+        if fresh_media is None:
+            failed(
+                f"{what}. FileReferenceExpiredError: source {source_link} "
+                f"is gone, can't refresh file_reference",
+                "пост в источнике удалён или остался без медиа",
+            )
+        return fresh_media
+
     async def _send_with_reference_refresh(
         self: "EventProcessor",
         *,
@@ -810,8 +830,7 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
         chat_id: int,
         ids: List[int],
         source_link: str,
-        flush_inserted: Callable[[], Awaitable[None]],
-        on_caption_too_long: Optional[Callable[[], Awaitable]] = None,
+        on_caption_too_long: Optional[Callable[[str], Awaitable[None]]] = None,
         log_kind: Optional[str] = None,
         context_suffix: str = "",
     ):
@@ -822,16 +841,16 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
         outgoing message/album *and* the shared source message/album), the
         same `send` closure serves both attempts unchanged.
 
-        `FloodWaitError`/`FloodPremiumWaitError` are flushed via `flush_inserted`
-        and re-raised at either attempt, same contract as every send
-        in this module. A ``MediaCaptionTooLongError`` from the *first* attempt
-        is left uncaught for the caller's own handler to dispatch to its
-        caption-split fallback; `on_caption_too_long` covers it recurring on
-        the retried send (only relevant for `new_message`/`new_album`'s
-        primary send — the caption-split fallbacks' own retry can't hit it,
-        since their caption is already empty/safe by construction).
+        `FloodWaitError`/`FloodPremiumWaitError` propagate from either attempt
+        (`_fan_out` persists the rows of the targets already sent before
+        they leave it), same contract as every send in this module. A ``MediaCaptionTooLongError`` from either attempt is
+        dispatched to `on_caption_too_long(context_suffix)` — the caller's
+        caption-split fallback, which fully handles the target (tracking
+        included) — and the target is then skipped. Without a hook
+        (the caption-split fallbacks' own sends, whose caption is already
+        empty/safe by construction) it is re-raised from the first attempt.
 
-        Shared by `new_message`'s and `new_album`'s primary sends, and by
+        Shared by `_send_message_to`'s and `_send_album_to`'s primary sends, and by
         `_send_with_caption_split`'s/`_send_album_with_caption_split`'s own
         retry-after-refresh. Returns `send()`'s result, or `None` if the
         caller should skip (as if via `continue`) this target.
@@ -841,12 +860,12 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
         async def _retry_after_refresh():
             try:
                 return await send()
-            except (errors.FloodWaitError, errors.FloodPremiumWaitError):
-                await flush_inserted()
+            except FLOOD_ERRORS:
                 raise
             except Exception as e:
                 if isinstance(e, errors.MediaCaptionTooLongError) and on_caption_too_long is not None:
-                    return await on_caption_too_long()
+                    await on_caption_too_long(" after file_reference refresh")
+                    return None
                 self._target_failed(
                     f"Error while sending {log_kind} to chat#{outgoing_chat}{context_suffix} "
                     f"after file_reference refresh. {type(e).__name__}: {e}",
@@ -856,40 +875,25 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
 
         try:
             return await send()
-        except (errors.FloodWaitError, errors.FloodPremiumWaitError):
-            await flush_inserted()
+        except FLOOD_ERRORS:
             raise
         except errors.FileReferenceExpiredError:
             # Refetch the source message(s) by id for a fresh file_reference
             # (the one grabbed when the message was iterated went stale
-            # before send). `None` here means the caller should skip
-            # (`continue`) this target: any source message is gone or has
-            # lost its media.
-            try:
-                fresh_media = await fetch_fresh_media(self._client, chat_id, ids)
-            except (errors.FloodWaitError, errors.FloodPremiumWaitError):
-                await flush_inserted()
-                raise
-            except Exception as e:
-                self._target_failed(
-                    f"Error while sending {kind} to chat#{outgoing_chat}. "
-                    f"FileReferenceExpiredError: refetch failed. "
-                    f"{type(e).__name__}: {e}",
-                    f"{type(e).__name__}: {e}",
-                )
-                return None
+            # before send). `None`: the caller skips (`continue`) this target.
+            fresh_media = await self._refetch_media(
+                chat_id, ids, f"{kind} {source_link}",
+                f"Error while sending {kind} to chat#{outgoing_chat}", self._target_failed,
+            )
             if fresh_media is None:
-                self._target_failed(
-                    f"Error while sending {kind} to chat#{outgoing_chat}. "
-                    f"FileReferenceExpiredError: source {kind} {source_link} "
-                    f"is gone, can't refresh file_reference",
-                    "пост в источнике удалён или остался без медиа",
-                )
                 return None
             apply_fresh_media(fresh_media)
             return await _retry_after_refresh()
         except errors.MediaCaptionTooLongError:
-            raise
+            if on_caption_too_long is None:
+                raise
+            await on_caption_too_long("")
+            return None
         except Exception as e:
             self._target_failed(
                 f"Error while sending {log_kind} to chat#{outgoing_chat}{context_suffix}. "
@@ -928,14 +932,14 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
                     self._client,
                     entity=outgoing_chat,
                     message=text,
-                    # `[]`, never `None`: a None would make send_message run
-                    # the raw text through the client's markdown parse_mode.
+                    # `[]`, never `None`: a None would let a client parse_mode
+                    # (Telethon defaults to markdown) reformat the raw text.
                     formatting_entities=entities or [],
                     reply_to=reply_to_id,
                     reply_to_topic_id=reply_to_topic_id,
                 )
                 return
-            except (errors.FloodWaitError, errors.FloodPremiumWaitError) as e:
+            except FLOOD_ERRORS as e:
                 attempt += 1
                 if attempt > _TAIL_SEND_FLOOD_RETRY_LIMIT:
                     self._logger.error(
@@ -964,18 +968,18 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
         reply_to: Optional[int],
         reply_to_topic_id: Optional[int],
         config: DirectionConfig,
-        flush_inserted: Callable[[], Awaitable[None]],
         track_media: Callable[[types.Message], Awaitable[None]],
+        apply_fresh_media: Callable[[List[types.TypeMessageMedia]], None],
         context_suffix: str = "",
     ) -> None:
-        """``MediaCaptionTooLongError`` fallback shared by `new_message`'s primary
+        """``MediaCaptionTooLongError`` fallback shared by `_send_message_to`'s primary
         send attempt and its file_reference-refresh retry: send the media without
         a caption, then the caption as a separate reply.
 
         A ``FileReferenceExpiredError`` from this fallback's own send (the
         reference was already stale on the primary, not-yet-refreshed attempt)
-        gets the same one-refresh-then-retry treatment as `new_message`'s outer
-        handler, via `_send_with_reference_refresh`.
+        gets the same one-refresh-then-retry treatment as the primary send,
+        via `_send_with_reference_refresh`.
         """
         if not filtered_message.media or not filtered_message.message:
             self._target_failed(
@@ -989,11 +993,6 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
         filtered_message.message = ""
         filtered_message.entities = None
 
-        def _apply_fresh_message_media(fresh: List[types.TypeMessageMedia]) -> None:
-            filtered_message.media = fresh[0]
-            # Also refresh the shared source message: see new_message.
-            message.media = fresh[0]
-
         outgoing_message = await self._send_with_reference_refresh(
             send=lambda: send_message(
                 self._client,
@@ -1005,13 +1004,12 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
                 invert_media=filtered_message.invert_media,
                 message_effect_id=filtered_message.effect,
             ),
-            apply_fresh_media=_apply_fresh_message_media,
+            apply_fresh_media=apply_fresh_media,
             kind="message",
             outgoing_chat=outgoing_chat,
             chat_id=chat_id,
             ids=[message.id],
             source_link=source_link,
-            flush_inserted=flush_inserted,
             log_kind="split message",
             context_suffix=context_suffix,
         )
@@ -1038,7 +1036,6 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
         outgoing_chat: int,
         chat_id: int,
         idxs: List[int],
-        album: EventAlbumMessage,
         album_link: str,
         files: List[types.TypeMessageMedia],
         captions: List[str],
@@ -1046,45 +1043,33 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
         reply_to: Optional[int],
         reply_to_topic_id: Optional[int],
         config: DirectionConfig,
-        flush_inserted: Callable[[], Awaitable[None]],
         track_media: Callable[[List[types.Message]], Awaitable[None]],
+        apply_fresh_media: Callable[[List[types.TypeMessageMedia]], None],
         invert_media: Optional[bool],
         message_effect_id: Optional[int],
         context_suffix: str = "",
     ) -> None:
-        """``MediaCaptionTooLongError`` fallback shared by `new_album`'s primary
+        """``MediaCaptionTooLongError`` fallback shared by `_send_album_to`'s primary
         send attempt and its file_reference-refresh retry: strip captions over
         1024 chars into separate text messages replying to the album, then send
         it with the safe captions.
 
         A ``FileReferenceExpiredError`` from this fallback's own send (the
         reference was already stale on the primary, not-yet-refreshed attempt)
-        gets the same one-refresh-then-retry treatment as `new_album`'s outer
-        handler, via `_send_with_reference_refresh`.
+        gets the same one-refresh-then-retry treatment as the primary send,
+        via `_send_with_reference_refresh`.
         """
         texts_to_send = []
         safe_captions = []
         safe_entities: List[List[types.TypeMessageEntity]] = []
         for i, caption in enumerate(captions):
-            # Telegram counts caption length in UTF-16 code units, not Python
-            # codepoints — an emoji-heavy caption can be <=1024 Python chars
-            # while still exceeding the real limit (surrogate pairs).
-            if len(utils.add_surrogate(caption)) > 1024:
+            if caption_too_long(caption):
                 texts_to_send.append((i, caption, album_entities[i]))
                 safe_captions.append("")
                 safe_entities.append([])
             else:
                 safe_captions.append(caption)
                 safe_entities.append(album_entities[i])
-
-        def _apply_fresh_album_media(fresh: List[types.TypeMessageMedia]) -> None:
-            nonlocal files
-            files = _keep_filter_uploads(files, fresh)
-            # Also refresh the shared source album: see new_album.
-            fresh_media_by_id = dict(zip(idxs, fresh, strict=True))
-            for original_message in album:
-                if original_message.id in fresh_media_by_id:
-                    original_message.media = fresh_media_by_id[original_message.id]
 
         outgoing_messages = await self._send_with_reference_refresh(
             send=lambda: send_file(
@@ -1098,13 +1083,12 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
                 invert_media=invert_media,
                 message_effect_id=message_effect_id,
             ),
-            apply_fresh_media=_apply_fresh_album_media,
+            apply_fresh_media=apply_fresh_media,
             kind="album",
             outgoing_chat=outgoing_chat,
             chat_id=chat_id,
             ids=idxs,
             source_link=album_link,
-            flush_inserted=flush_inserted,
             log_kind="split album",
             context_suffix=context_suffix,
         )
@@ -1136,18 +1120,82 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
                 context_suffix=context_suffix,
             )
 
-    def _make_flush_inserted(
-        self: "EventProcessor", inserted: List[MirrorMessage], link: str
-    ) -> Callable[[], Awaitable[None]]:
-        """Closure over `inserted`: persists buffered `MirrorMessage` rows via
-        `insert_batch`, leaving them queued for a later flush attempt if the
-        write fails — the fan-out targets they describe are already sent, so
-        losing their rows would strand them for a later edit/delete/resync.
-        Shared by `new_message` and `new_album` so both fan-outs get the same
-        already-sent-survives-a-DB-hiccup guarantee.
-        """
+    async def new_message(
+        self: "EventProcessor", chat_id: int, message: EventMessage, message_link: str
+    ):
+        fp = self._fingerprint(chat_id, [message])
+        async with self._track_fanout([(chat_id, message.id)]), \
+                self._recording(chat_id, [message.id], message_link), \
+                self._dedup_turn(fp):
+            await self._fan_out(chat_id, [message], message_link, fp, album=False)
+
+    async def new_album(
+        self: "EventProcessor", chat_id: int, album: EventAlbumMessage, album_link: str
+    ) -> None:
+        fp = self._fingerprint(chat_id, album)
+        async with self._track_fanout([(chat_id, m.id) for m in album]), \
+                self._recording(chat_id, [m.id for m in album], album_link), \
+                self._dedup_turn(fp):
+            await self._fan_out(chat_id, album, album_link, fp, album=True)
+
+    @__handle_exceptions
+    async def _fan_out(
+        self: "EventProcessor", chat_id: int, source: List[EventMessage], link: str,
+        fp: Optional[str], *, album: bool,
+    ) -> None:
+        """`new_message`'s and `new_album`'s fan-out: `source` (the message as a
+        one-item list, or the album) to every target of `chat_id` — the skips,
+        the link rewrite and the filters per target, then `_send_message_to` /
+        `_send_album_to`."""
+        strict_media_mode.set(self._strict_media_errors)
+        label = "[New album]" if album else "[New message]"
+        first = source[0]
+        if not album and first.action is not None:
+            self._logger.info(f"{label}: {link} is a service message, skipping")
+            return
+
+        restricted_saving_content: bool = bool(first.chat and first.chat.noforwards)
+
+        outgoing_chats = self._chat_mapping.get(chat_id)
+        if not outgoing_chats:
+            self._logger.warning(
+                f"{label}: No target chats for chat#{chat_id}" if album
+                else f"{label}: No target chats for message {link}"
+            )
+            return
+
+        # Past the skips above (a service message isn't «cut off»); one a direction
+        # skips later (its topic, its filters) still is — they may need the closed client.
+        self._stopped()
+        self._logger.info(f"{label}: {link}")
+
+        reply_to_messages: Dict[Tuple[int, Optional[int]], int] = (
+            await self._reply_target_mirrors(chat_id, first.reply_to_msg_id)
+            if first.is_reply
+            else {}
+        )
+
+        # Copy quiz poll as simple poll
+        if isinstance(first.media, types.MessageMediaPoll):
+            first.media.poll.quiz = None
+
+        ids = [m.id for m in source]
+        inserted: List[MirrorMessage] = []
+        # Resolve each distinct t.me link once for the whole fan-out.
+        link_cache: dict = {}
+        # Targets that already hold a mirror of this source in a given topic —
+        # skip them so a past_mode retry (or a re-delivered update) can't send
+        # a duplicate.
+        already_mirrored = Counter(
+            (m.mirror_channel, m.source_topic_id, m.mirror_topic_id)
+            for m in await self._database.get_messages(first.id, chat_id)
+        )
 
         async def flush_inserted() -> None:
+            """Persists the buffered rows, leaving them queued for a later
+            flush if the write fails — the targets they describe are already
+            sent, so losing their rows would strand them for a later
+            edit/delete/resync."""
             if not inserted:
                 return
             try:
@@ -1162,587 +1210,316 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
                 # doesn't re-insert them (duplicate binding_id rows).
                 inserted.clear()
 
-        return flush_inserted
-
-    async def new_message(
-        self: "EventProcessor", chat_id: int, message: EventMessage, message_link: str
-    ):
-        fp = self._fingerprint(chat_id, [message])
-        async with self._track_fanout([(chat_id, message.id)]), \
-                self._recording(chat_id, [message.id], message_link), \
-                self._dedup_turn(fp):
-            await self._new_message_impl(chat_id, message, message_link, fp)
-
-    @__handle_exceptions
-    async def _new_message_impl(
-        self: "EventProcessor", chat_id: int, message: EventMessage, message_link: str,
-        fp: Optional[str],
-    ):
-        strict_media_mode.set(self._strict_media_errors)
-        if message.action is not None:
-            self._logger.info(
-                f"[New message]: {message_link} is a service message, skipping"
-            )
-            return
-
-        restricted_saving_content: bool = bool(message.chat and message.chat.noforwards)
-
-        outgoing_chats = self._chat_mapping.get(chat_id)
-        if not outgoing_chats:
-            self._logger.warning(
-                f"[New message]: No target chats for message {message_link}"
-            )
-            return
-
-        # Past the skips above (a service message isn't «cut off»); one a direction
-        # skips later (its topic, its filters) still is — they may need the closed client.
-        self._stopped()
-        self._logger.info(f"[New message]: {message_link}")
-
-        reply_to_messages: Dict[Tuple[int, Optional[int]], int] = (
-            await self._reply_target_mirrors(chat_id, message.reply_to_msg_id)
-            if message.is_reply
-            else {}
-        )
-
-        # Copy quiz poll as simple poll
-        if isinstance(message.media, types.MessageMediaPoll):
-            message.media.poll.quiz = None
-
-        inserted: List[MirrorMessage] = []
-        # Resolve each distinct t.me link once for the whole fan-out.
-        link_cache: dict = {}
-        # Targets that already hold a mirror of this source message in a given
-        # topic — skip them so a past_mode retry (or a re-delivered update)
-        # can't send a duplicate.
-        already_mirrored = Counter(
-            (m.mirror_channel, m.source_topic_id, m.mirror_topic_id)
-            for m in await self._database.get_messages(message.id, chat_id)
-        )
-
-        flush_inserted = self._make_flush_inserted(inserted, message_link)
         outcomes = current_outcomes.get() or Outcomes()
+        delivered = False  # the current target's
 
-        for outgoing_chat, configs in outgoing_chats.items():
-            matching = [c for c in configs if self._matches_from_topic(c, message)]
-            for config in matching:
-                if self._already_mirrored_skip(
-                    "[New message]", message_link, outgoing_chat, config, already_mirrored
-                ):
-                    continue
-                if self._restricted_content_blocks(
-                    config, restricted_saving_content, chat_id, outgoing_chat
-                ):
-                    continue
-                outcomes.expect(outgoing_chat, config.to_topic_id)
-                if await self._is_repeat(fp, outgoing_chat, config, chat_id, [message.id]):
-                    outcomes.duplicate()
-                    self._logger.info(
-                        f"[New message]: {message_link} is a repeat in chat#{outgoing_chat}, skipping"
-                    )
-                    continue
+        async def record(
+            outgoing_chat: int, config: DirectionConfig, rows: Optional[List[MirrorMessage]]
+        ) -> None:
+            """A target delivered: its rows (None — delivered, but they can't
+            be told apart) persisted before the send delay, so a kill during
+            the sleep can't leave a delivered post untracked."""
+            nonlocal delivered
+            delivered = True
+            outcomes.sent()
+            if rows is None:
+                return
+            inserted.extend(rows)
+            await flush_inserted()
+            await self._remember_sent(fp, outgoing_chat, config, chat_id, ids)
 
-                message_copy = self.copy_message(message)
-                # Rewrite internal t.me links BEFORE filters can strip them (copy mode only)
-                if config.mode == "copy":
-                    await self._rewrite_links(
-                        message_copy, chat_id, outgoing_chat,
-                        config.fallback_link_url, link_cache, config.to_topic_id,
-                    )
-
-                filtered_message: EventMessage
-                try:
-                    filter_action, filtered_message = await config.filters.process(
-                        message_copy, events.NewMessage.Event
-                    )
-                except (
-                    errors.FloodWaitError,
-                    errors.FloodPremiumWaitError,
-                    MediaDownloadError,
-                ):
-                    # earlier fan-out targets are already sent — persist their
-                    # rows before this propagates (same as the send handlers)
-                    await flush_inserted()
-                    raise
-                except Exception as e:
-                    # A bug in one target's filter chain must not abort delivery
-                    # to the remaining targets in this fan-out.
-                    self._target_failed(
-                        f"[New message]: filter chain failed for chat#{outgoing_chat}, "
-                        f"skipping this target. {type(e).__name__}: {e}",
-                        f"сбой фильтра: {type(e).__name__}: {e}",
-                        exc_info=True,
-                    )
-                    continue
-
-                if filter_action is FilterAction.DISCARD:
-                    outcomes.filtered()
-                    self._logger.info(
-                        f"[New message]: Message {message_link} was skipped "
-                        f"by the filter for chat#{outgoing_chat}"
-                    )
-                    continue
-
-                reply_to, reply_to_topic_id = self._resolve_reply_target(
-                    config, reply_to_messages, outgoing_chat
-                )
-
-                async def track_media(
-                    sent: types.Message,
-                    filtered_message: EventMessage = filtered_message,
-                    outgoing_chat: int = outgoing_chat,
-                    config: DirectionConfig = config,
-                ) -> None:
-                    outcomes.sent()
-                    inserted.append(
-                        MirrorMessage(
-                            original_id=filtered_message.id,
-                            original_channel=chat_id,
-                            mirror_id=sent.id,
-                            mirror_channel=outgoing_chat,
-                            mirror_topic_id=config.to_topic_id,
-                            source_topic_id=config.from_topic_id,
-                            source_media_id=source_media_id(message.media),
+        try:
+            for outgoing_chat, configs in outgoing_chats.items():
+                for config in [c for c in configs if self._matches_from_topic(c, first)]:
+                    if self._already_mirrored_skip(
+                        label, link, outgoing_chat, config, already_mirrored
+                    ):
+                        continue
+                    if self._restricted_content_blocks(
+                        config, restricted_saving_content, chat_id, outgoing_chat
+                    ):
+                        continue
+                    outcomes.expect(outgoing_chat, config.to_topic_id)
+                    if await self._is_repeat(fp, outgoing_chat, config, chat_id, ids):
+                        outcomes.duplicate()
+                        self._logger.info(
+                            f"{label}: {link} is a repeat in chat#{outgoing_chat}, skipping"
                         )
-                    )
-                    # Persist before the delay: a kill during the sleep must
-                    # not leave an already-delivered message untracked (same
-                    # write-then-sleep order as new_album).
-                    await flush_inserted()
-                    await self._remember_sent(fp, outgoing_chat, config, chat_id, [message.id])
+                        continue
 
-                def _apply_fresh_message_media(
-                    fresh: List[types.TypeMessageMedia],
-                    filtered_message: EventMessage = filtered_message,
-                ) -> None:
-                    filtered_message.media = fresh[0]
-                    # Also refresh the shared source message: every remaining
-                    # fan-out target for it copies from `message`, and would
-                    # otherwise redo this same refetch against the same stale
-                    # reference once per target.
-                    message.media = fresh[0]
+                    copies = self.copy_album(source) if album else [self.copy_message(first)]
+                    # Rewrite internal t.me links BEFORE filters can strip them (copy mode only)
+                    if config.mode == "copy":
+                        for msg in copies:
+                            await self._rewrite_links(
+                                msg, chat_id, outgoing_chat,
+                                config.fallback_link_url, link_cache, config.to_topic_id,
+                            )
 
-                async def _do_send(
-                    outgoing_chat: int = outgoing_chat,
-                    filtered_message: EventMessage = filtered_message,
-                    reply_to: Optional[int] = reply_to,
-                    reply_to_topic_id: Optional[int] = reply_to_topic_id,
-                    config: DirectionConfig = config,
-                ):
-                    return (
-                        await send_message(
-                            self._client,
-                            entity=outgoing_chat,
-                            message=filtered_message,
-                            formatting_entities=filtered_message.entities,
-                            reply_to=reply_to,
-                            reply_to_topic_id=reply_to_topic_id,
-                            invert_media=filtered_message.invert_media,
-                            message_effect_id=filtered_message.effect,
+                    try:
+                        filter_action, filtered = await config.filters.process(
+                            copies if album else copies[0],
+                            events.Album.Event if album else events.NewMessage.Event,
                         )
-                        if config.mode == "copy"
-                        else await forward_messages(
-                            self._client,
-                            entity=outgoing_chat,
-                            messages=message,
-                            reply_to_topic_id=config.to_topic_id,
+                    except (*FLOOD_ERRORS, MediaDownloadError):
+                        raise  # past the per-target handler below: see the outer one
+                    except Exception as e:
+                        # A bug in one target's filter chain must not abort delivery
+                        # to the remaining targets in this fan-out.
+                        self._target_failed(
+                            f"{label}: filter chain failed for chat#{outgoing_chat}, "
+                            f"skipping this target. {type(e).__name__}: {e}",
+                            f"сбой фильтра: {type(e).__name__}: {e}",
+                            exc_info=True,
                         )
-                    )
+                        continue
 
-                async def _on_caption_too_long(
-                    outgoing_chat: int = outgoing_chat,
-                    filtered_message: EventMessage = filtered_message,
-                    reply_to: Optional[int] = reply_to,
-                    reply_to_topic_id: Optional[int] = reply_to_topic_id,
-                    config: DirectionConfig = config,
-                ):
-                    # Same caption-too-long fallback as the primary attempt
-                    # above. Media presence was already confirmed by the
-                    # refresh above.
-                    await self._send_with_caption_split(
-                        outgoing_chat=outgoing_chat,
+                    if filter_action is FilterAction.DISCARD:
+                        outcomes.filtered()
+                        self._logger.info(
+                            f"{label}: Message {link} was skipped "
+                            f"by the filter for chat#{outgoing_chat}"
+                        )
+                        continue
+
+                    reply_to, reply_to_topic_id = self._resolve_reply_target(
+                        config, reply_to_messages, outgoing_chat
+                    )
+                    send_to = self._send_album_to if album else self._send_message_to
+                    delivered = False
+                    await send_to(
                         chat_id=chat_id,
-                        message=message,
-                        source_link=message_link,
-                        filtered_message=filtered_message,
+                        source=source,
+                        link=link,
+                        outgoing_chat=outgoing_chat,
+                        config=config,
+                        filtered=filtered,
                         reply_to=reply_to,
                         reply_to_topic_id=reply_to_topic_id,
-                        config=config,
-                        flush_inserted=flush_inserted,
-                        track_media=track_media,
-                        context_suffix=" after file_reference refresh",
+                        record=functools.partial(record, outgoing_chat, config),
                     )
-                    # Tracking (if the media was actually delivered), and
-                    # config.send_delay, already happened inside
-                    # _send_with_caption_split / here.
-                    if config.send_delay:
+                    if delivered and config.send_delay:
                         await asyncio.sleep(config.send_delay)
-                    return _CAPTION_SPLIT_HANDLED
-
-                try:
-                    # The media's file_reference (grabbed when the message was
-                    # iterated) can go stale before we get to send it —
-                    # refetch the source message for a fresh one and retry
-                    # once (FileReferenceExpiredError, copy mode only).
-                    outgoing_message = await self._send_with_reference_refresh(
-                        send=_do_send,
-                        apply_fresh_media=_apply_fresh_message_media,
-                        kind="message",
-                        outgoing_chat=outgoing_chat,
-                        chat_id=chat_id,
-                        ids=[message.id],
-                        source_link=message_link,
-                        flush_inserted=flush_inserted,
-                        on_caption_too_long=_on_caption_too_long,
-                    )
-                except errors.MediaCaptionTooLongError:
-                    # MediaCaptionTooLongError can only originate from the
-                    # send_message() call above, which only runs in copy mode.
-                    await self._send_with_caption_split(
-                        outgoing_chat=outgoing_chat,
-                        chat_id=chat_id,
-                        message=message,
-                        source_link=message_link,
-                        filtered_message=filtered_message,
-                        reply_to=reply_to,
-                        reply_to_topic_id=reply_to_topic_id,
-                        config=config,
-                        flush_inserted=flush_inserted,
-                        track_media=track_media,
-                    )
-                    # Tracking (if the media was actually delivered) already
-                    # happened inside _send_with_caption_split.
-                    if config.send_delay:
-                        await asyncio.sleep(config.send_delay)
-                    continue
-
-                if outgoing_message is _CAPTION_SPLIT_HANDLED:
-                    continue
-                if outgoing_message is None:
-                    continue
-
-                await track_media(outgoing_message)
-
-                if config.send_delay:
-                    await asyncio.sleep(config.send_delay)
+        except (*FLOOD_ERRORS, MediaDownloadError):
+            # Earlier fan-out targets are already sent — persist their rows
+            # before this propagates (to past_mode's retry wrapper).
+            await flush_inserted()
+            raise
 
         await flush_inserted()
 
-    async def new_album(
-        self: "EventProcessor", chat_id: int, album: EventAlbumMessage, album_link: str
+    async def _send_message_to(
+        self: "EventProcessor",
+        *,
+        chat_id: int,
+        source: List[EventMessage],
+        link: str,
+        outgoing_chat: int,
+        config: DirectionConfig,
+        filtered: EventMessage,
+        reply_to: Optional[int],
+        reply_to_topic_id: Optional[int],
+        record: Callable[[Optional[List[MirrorMessage]]], Awaitable[None]],
     ) -> None:
-        fp = self._fingerprint(chat_id, album)
-        async with self._track_fanout([(chat_id, m.id) for m in album]), \
-                self._recording(chat_id, [m.id for m in album], album_link), \
-                self._dedup_turn(fp):
-            await self._new_album_impl(chat_id, album, album_link, fp)
+        """One target of `_fan_out` for a single message: send (or forward)
+        `filtered`, track it (`record`; `_fan_out` waits `config.send_delay`)."""
+        message = source[0]
 
-    @__handle_exceptions
-    async def _new_album_impl(
-        self: "EventProcessor", chat_id: int, album: EventAlbumMessage, album_link: str,
-        fp: Optional[str],
-    ) -> None:
-        strict_media_mode.set(self._strict_media_errors)
-        incoming_first_message: EventMessage = album[0]
-        restricted_saving_content: bool = bool(
-            incoming_first_message.chat and incoming_first_message.chat.noforwards
-        )
-
-        outgoing_chats = self._chat_mapping.get(chat_id)
-        if not outgoing_chats:
-            self._logger.warning(f"[New album]: No target chats for chat#{chat_id}")
-            return
-
-        self._stopped()  # past the skip above, as in new_message
-        self._logger.info(f"[New album]: {album_link}")
-
-        reply_to_messages: Dict[Tuple[int, Optional[int]], int] = (
-            await self._reply_target_mirrors(
-                chat_id, incoming_first_message.reply_to_msg_id
-            )
-            if incoming_first_message.is_reply
-            else {}
-        )
-
-        inserted: List[MirrorMessage] = []
-        # Resolve each distinct t.me link once for the whole fan-out.
-        link_cache: dict = {}
-        already_mirrored = Counter(
-            (m.mirror_channel, m.source_topic_id, m.mirror_topic_id)
-            for m in await self._database.get_messages(
-                incoming_first_message.id, chat_id
-            )
-        )
-
-        flush_inserted = self._make_flush_inserted(inserted, album_link)
-        outcomes = current_outcomes.get() or Outcomes()
-
-        for outgoing_chat, configs in outgoing_chats.items():
-            matching = [
-                c for c in configs
-                if self._matches_from_topic(c, incoming_first_message)
-            ]
-            for config in matching:
-                if self._already_mirrored_skip(
-                    "[New album]", album_link, outgoing_chat, config, already_mirrored
-                ):
-                    continue
-                if self._restricted_content_blocks(
-                    config, restricted_saving_content, chat_id, outgoing_chat
-                ):
-                    continue
-                outcomes.expect(outgoing_chat, config.to_topic_id)
-                if await self._is_repeat(fp, outgoing_chat, config, chat_id, [m.id for m in album]):
-                    outcomes.duplicate()
-                    self._logger.info(
-                        f"[New album]: {album_link} is a repeat in chat#{outgoing_chat}, skipping"
-                    )
-                    continue
-
-                album_copy = self.copy_album(album)
-                # Rewrite internal t.me links BEFORE filters can strip them (copy mode only)
-                if config.mode == "copy":
-                    for msg in album_copy:
-                        await self._rewrite_links(
-                            msg, chat_id, outgoing_chat,
-                            config.fallback_link_url, link_cache, config.to_topic_id,
-                        )
-
-                filtered_album: EventAlbumMessage
-                try:
-                    filter_action, filtered_album = await config.filters.process(
-                        album_copy, events.Album.Event
-                    )
-                except (
-                    errors.FloodWaitError,
-                    errors.FloodPremiumWaitError,
-                    MediaDownloadError,
-                ):
-                    # earlier fan-out targets are already sent — persist their
-                    # rows before this propagates (same as the send handlers)
-                    await flush_inserted()
-                    raise
-                except Exception as e:
-                    # A bug in one target's filter chain must not abort delivery
-                    # to the remaining targets in this fan-out.
-                    self._target_failed(
-                        f"[New album]: filter chain failed for chat#{outgoing_chat}, "
-                        f"skipping this target. {type(e).__name__}: {e}",
-                        f"сбой фильтра: {type(e).__name__}: {e}",
-                        exc_info=True,
-                    )
-                    continue
-
-                if filter_action is FilterAction.DISCARD:
-                    outcomes.filtered()
-                    self._logger.info(
-                        f"[New album]: Message {album_link} was skipped "
-                        f"by the filter for chat#{outgoing_chat}"
-                    )
-                    continue
-
-                idxs: List[int] = []
-                files: List[types.TypeMessageMedia] = []
-                captions: List[str] = []
-                album_entities: List[List[types.TypeMessageEntity]] = []
-                for incoming_message in filtered_album:
-                    idxs.append(incoming_message.id)
-                    files.append(incoming_message.media)
-                    # Use raw message text with explicit formatting_entities to avoid
-                    # double-parsing (workaround for github.com/LonamiWebs/Telethon/issues/3065)
-                    captions.append(incoming_message.message or "")
-                    album_entities.append(incoming_message.entities or [])
-
-                reply_to, reply_to_topic_id = self._resolve_reply_target(
-                    config, reply_to_messages, outgoing_chat
+        async def track_media(sent: types.Message) -> None:
+            await record([
+                MirrorMessage(
+                    original_id=filtered.id,
+                    original_channel=chat_id,
+                    mirror_id=sent.id,
+                    mirror_channel=outgoing_chat,
+                    mirror_topic_id=config.to_topic_id,
+                    source_topic_id=config.from_topic_id,
+                    source_media_id=source_media_id(message.media),
                 )
+            ])
 
-                async def track_media(
-                    sent: List[types.Message],
-                    idxs: List[int] = idxs,
-                    outgoing_chat: int = outgoing_chat,
-                    config: DirectionConfig = config,
-                ) -> None:
-                    outcomes.sent()
-                    if len(sent) != len(idxs):
-                        # The positional zip below maps each sent message back to
-                        # a source id; a count mismatch means we can't trust that
-                        # mapping. Skip tracking rather than write wrong rows —
-                        # the album is delivered, it just won't be reachable by a
-                        # later edit/delete of the source.
-                        self._logger.error(
-                            f"[New album]: send to chat#{outgoing_chat} returned "
-                            f"{len(sent)} message(s) for {len(idxs)} "
-                            f"source item(s) — album NOT tracked (edit/delete of "
-                            f"the source won't reach it)"
-                        )
-                        return
-                    source_media_by_id = {m.id: m.media for m in album}
-                    inserted.extend(
-                        MirrorMessage(
-                            original_id=idxs[message_index],
-                            original_channel=chat_id,
-                            mirror_id=sent_message.id,
-                            mirror_channel=outgoing_chat,
-                            mirror_topic_id=config.to_topic_id,
-                            source_topic_id=config.from_topic_id,
-                            source_media_id=source_media_id(
-                                source_media_by_id.get(idxs[message_index])
-                            ),
-                        )
-                        for message_index, sent_message in enumerate(sent)
-                    )
-                    # Persist before the delay: a kill during the sleep must
-                    # not leave an already-delivered album untracked (same
-                    # write-then-sleep order as new_message).
-                    await flush_inserted()
-                    await self._remember_sent(fp, outgoing_chat, config, chat_id, [m.id for m in album])
+        def apply_fresh_media(fresh: List[types.TypeMessageMedia]) -> None:
+            filtered.media = fresh[0]
+            # Also refresh the shared source message: every remaining fan-out
+            # target for it copies from `message`, and would otherwise redo
+            # this same refetch against the same stale reference once per
+            # target.
+            message.media = fresh[0]
 
-                # `files` is intentionally read by name (not bound as a
-                # default arg like the other loop locals below) in `_do_send`
-                # and `_on_caption_too_long`: it must see the *rebind* this
-                # function does below when the retry needs the refreshed
-                # media — a default arg would instead freeze the stale
-                # pre-refresh value. Safe because `_do_send` and
-                # `_on_caption_too_long` are only ever called synchronously
-                # within this same loop iteration, never after it.
-                def _apply_fresh_album_media(
-                    fresh: List[types.TypeMessageMedia],
-                    idxs: List[int] = idxs,
-                ) -> None:
-                    nonlocal files
-                    files = _keep_filter_uploads(files, fresh)
-                    # Also refresh the shared source album: every remaining
-                    # fan-out target for it copies from `album`, and would
-                    # otherwise redo this same refetch against the same stale
-                    # references once per target.
-                    fresh_media_by_id = dict(zip(idxs, fresh, strict=True))
-                    for original_message in album:
-                        if original_message.id in fresh_media_by_id:
-                            original_message.media = fresh_media_by_id[
-                                original_message.id
-                            ]
+        async def do_send():
+            if config.mode == "copy":
+                return await send_message(
+                    self._client,
+                    entity=outgoing_chat,
+                    message=filtered,
+                    formatting_entities=filtered.entities,
+                    reply_to=reply_to,
+                    reply_to_topic_id=reply_to_topic_id,
+                    invert_media=filtered.invert_media,
+                    message_effect_id=filtered.effect,
+                )
+            return await forward_messages(
+                self._client,
+                entity=outgoing_chat,
+                messages=message,
+                reply_to_topic_id=config.to_topic_id,
+            )
 
-                async def _do_send(
-                    outgoing_chat: int = outgoing_chat,
-                    captions: List[str] = captions,
-                    album_entities: List[List[types.TypeMessageEntity]] = album_entities,
-                    reply_to: Optional[int] = reply_to,
-                    reply_to_topic_id: Optional[int] = reply_to_topic_id,
-                    config: DirectionConfig = config,
-                    invert_media: Optional[bool] = filtered_album[0].invert_media,
-                    message_effect_id: Optional[int] = filtered_album[0].effect,
-                ):
-                    return (
-                        await send_file(
-                            self._client,
-                            entity=outgoing_chat,
-                            caption=captions,
-                            file=files,  # noqa: B023 — see comment above _apply_fresh_album_media
-                            formatting_entities=album_entities,
-                            reply_to=reply_to,
-                            reply_to_topic_id=reply_to_topic_id,
-                            invert_media=invert_media,
-                            message_effect_id=message_effect_id,
-                        )
-                        if config.mode == "copy"
-                        else await forward_messages(
-                            self._client,
-                            entity=outgoing_chat,
-                            messages=album,
-                            reply_to_topic_id=config.to_topic_id,
-                        )
-                    )
+        async def on_caption_too_long(context_suffix: str) -> None:
+            # Tracking (if the media was actually delivered) happens inside
+            # _send_with_caption_split.
+            await self._send_with_caption_split(
+                outgoing_chat=outgoing_chat,
+                chat_id=chat_id,
+                message=message,
+                source_link=link,
+                filtered_message=filtered,
+                reply_to=reply_to,
+                reply_to_topic_id=reply_to_topic_id,
+                config=config,
+                track_media=track_media,
+                apply_fresh_media=apply_fresh_media,
+                context_suffix=context_suffix,
+            )
 
-                async def _on_caption_too_long(
-                    outgoing_chat: int = outgoing_chat,
-                    idxs: List[int] = idxs,
-                    captions: List[str] = captions,
-                    album_entities: List[List[types.TypeMessageEntity]] = album_entities,
-                    reply_to: Optional[int] = reply_to,
-                    reply_to_topic_id: Optional[int] = reply_to_topic_id,
-                    config: DirectionConfig = config,
-                    invert_media: Optional[bool] = filtered_album[0].invert_media,
-                    message_effect_id: Optional[int] = filtered_album[0].effect,
-                ):
-                    # Same caption-too-long fallback as the primary attempt
-                    # above.
-                    await self._send_album_with_caption_split(
-                        outgoing_chat=outgoing_chat,
-                        chat_id=chat_id,
-                        idxs=idxs,
-                        album=album,
-                        album_link=album_link,
-                        files=files,  # noqa: B023 — see comment above _apply_fresh_album_media
-                        captions=captions,
-                        album_entities=album_entities,
-                        reply_to=reply_to,
-                        reply_to_topic_id=reply_to_topic_id,
-                        config=config,
-                        flush_inserted=flush_inserted,
-                        track_media=track_media,
-                        invert_media=invert_media,
-                        message_effect_id=message_effect_id,
-                        context_suffix=" after file_reference refresh",
-                    )
-                    if config.send_delay:
-                        await asyncio.sleep(config.send_delay)
-                    return _CAPTION_SPLIT_HANDLED
+        # The media's file_reference (grabbed when the message was iterated)
+        # can go stale before we get to send it — refetch the source message
+        # for a fresh one and retry once (FileReferenceExpiredError, copy mode
+        # only).
+        sent = await self._send_with_reference_refresh(
+            send=do_send,
+            apply_fresh_media=apply_fresh_media,
+            kind="message",
+            outgoing_chat=outgoing_chat,
+            chat_id=chat_id,
+            ids=[message.id],
+            source_link=link,
+            on_caption_too_long=on_caption_too_long,
+        )
+        if sent is not None:
+            await track_media(sent)
 
-                try:
-                    # See new_message: one of the album's file_references can
-                    # go stale before send — refetch the source messages and
-                    # retry once (FileReferenceExpiredError, copy mode only).
-                    outgoing_messages = await self._send_with_reference_refresh(
-                        send=_do_send,
-                        apply_fresh_media=_apply_fresh_album_media,
-                        kind="album",
-                        outgoing_chat=outgoing_chat,
-                        chat_id=chat_id,
-                        ids=idxs,
-                        source_link=album_link,
-                        flush_inserted=flush_inserted,
-                        on_caption_too_long=_on_caption_too_long,
-                    )
-                except errors.MediaCaptionTooLongError:
-                    # MediaCaptionTooLongError can only originate from the
-                    # send_file() call above, which only runs in copy mode.
-                    await self._send_album_with_caption_split(
-                        outgoing_chat=outgoing_chat,
-                        chat_id=chat_id,
-                        idxs=idxs,
-                        album=album,
-                        album_link=album_link,
-                        files=files,
-                        captions=captions,
-                        album_entities=album_entities,
-                        reply_to=reply_to,
-                        reply_to_topic_id=reply_to_topic_id,
-                        config=config,
-                        flush_inserted=flush_inserted,
-                        track_media=track_media,
-                        invert_media=filtered_album[0].invert_media,
-                        message_effect_id=filtered_album[0].effect,
-                    )
-                    # Tracking (if the album was actually delivered) already
-                    # happened inside _send_album_with_caption_split.
-                    if config.send_delay:
-                        await asyncio.sleep(config.send_delay)
-                    continue
+    async def _send_album_to(
+        self: "EventProcessor",
+        *,
+        chat_id: int,
+        source: List[EventMessage],
+        link: str,
+        outgoing_chat: int,
+        config: DirectionConfig,
+        filtered: EventAlbumMessage,
+        reply_to: Optional[int],
+        reply_to_topic_id: Optional[int],
+        record: Callable[[Optional[List[MirrorMessage]]], Awaitable[None]],
+    ) -> None:
+        """One target of `_fan_out` for an album: send (or forward)
+        `filtered`, track it (`record`; `_fan_out` waits `config.send_delay`)."""
+        album = source
+        idxs = [m.id for m in filtered]
+        files: List[types.TypeMessageMedia] = [m.media for m in filtered]
+        # Use raw message text with explicit formatting_entities to avoid
+        # double-parsing (workaround for github.com/LonamiWebs/Telethon/issues/3065)
+        captions = [m.message or "" for m in filtered]
+        album_entities: List[List[types.TypeMessageEntity]] = [m.entities or [] for m in filtered]
+        invert_media = filtered[0].invert_media
+        message_effect_id = filtered[0].effect
 
-                if outgoing_messages is _CAPTION_SPLIT_HANDLED:
-                    continue
-                if outgoing_messages is None:
-                    continue
+        async def track_media(sent: List[types.Message]) -> None:
+            if len(sent) != len(idxs):
+                await record(None)
+                # The positional zip below maps each sent message back to a
+                # source id; a count mismatch means we can't trust that
+                # mapping. Skip tracking rather than write wrong rows — the
+                # album is delivered, it just won't be reachable by a later
+                # edit/delete of the source.
+                self._logger.error(
+                    f"[New album]: send to chat#{outgoing_chat} returned "
+                    f"{len(sent)} message(s) for {len(idxs)} "
+                    f"source item(s) — album NOT tracked (edit/delete of "
+                    f"the source won't reach it)"
+                )
+                return
+            source_media_by_id = {m.id: m.media for m in album}
+            await record([
+                MirrorMessage(
+                    original_id=idxs[message_index],
+                    original_channel=chat_id,
+                    mirror_id=sent_message.id,
+                    mirror_channel=outgoing_chat,
+                    mirror_topic_id=config.to_topic_id,
+                    source_topic_id=config.from_topic_id,
+                    source_media_id=source_media_id(source_media_by_id.get(idxs[message_index])),
+                )
+                for message_index, sent_message in enumerate(sent)
+            ])
 
-                # Expect non-empty list of messages
-                if utils.is_list_like(outgoing_messages):
-                    await track_media(outgoing_messages)
+        def apply_fresh_media(fresh: List[types.TypeMessageMedia]) -> None:
+            # In place, so the retry sends it. Also refresh the shared source
+            # album: every remaining fan-out target for it copies from
+            # `album`, and would otherwise redo this same refetch against the
+            # same stale references once per target.
+            files[:] = _keep_filter_uploads(files, fresh)
+            fresh_media_by_id = dict(zip(idxs, fresh, strict=True))
+            for original_message in album:
+                if original_message.id in fresh_media_by_id:
+                    original_message.media = fresh_media_by_id[original_message.id]
 
-                if config.send_delay:
-                    await asyncio.sleep(config.send_delay)
+        async def do_send():
+            if config.mode == "copy":
+                return await send_file(
+                    self._client,
+                    entity=outgoing_chat,
+                    caption=captions,
+                    file=files,
+                    formatting_entities=album_entities,
+                    reply_to=reply_to,
+                    reply_to_topic_id=reply_to_topic_id,
+                    invert_media=invert_media,
+                    message_effect_id=message_effect_id,
+                )
+            return await forward_messages(
+                self._client,
+                entity=outgoing_chat,
+                messages=album,
+                reply_to_topic_id=config.to_topic_id,
+            )
 
-        await flush_inserted()
+        async def on_caption_too_long(context_suffix: str) -> None:
+            # Tracking (if the album was actually delivered) happens inside
+            # _send_album_with_caption_split.
+            await self._send_album_with_caption_split(
+                outgoing_chat=outgoing_chat,
+                chat_id=chat_id,
+                idxs=idxs,
+                album_link=link,
+                files=files,
+                captions=captions,
+                album_entities=album_entities,
+                reply_to=reply_to,
+                reply_to_topic_id=reply_to_topic_id,
+                config=config,
+                track_media=track_media,
+                apply_fresh_media=apply_fresh_media,
+                invert_media=invert_media,
+                message_effect_id=message_effect_id,
+                context_suffix=context_suffix,
+            )
+
+        # See _send_message_to: one of the album's file_references can go
+        # stale before send — refetch the source messages and retry once
+        # (FileReferenceExpiredError, copy mode only).
+        sent = await self._send_with_reference_refresh(
+            send=do_send,
+            apply_fresh_media=apply_fresh_media,
+            kind="album",
+            outgoing_chat=outgoing_chat,
+            chat_id=chat_id,
+            ids=idxs,
+            source_link=link,
+            on_caption_too_long=on_caption_too_long,
+        )
+        if sent is not None:
+            await track_media(sent)
 
     @__handle_exceptions
     async def edit_message(
@@ -1838,7 +1615,7 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
                     filter_action, filtered_message = await config.filters.process(
                         message_copy, events.MessageEdited.Event
                     )
-                except (errors.FloodWaitError, errors.FloodPremiumWaitError) as e:
+                except FLOOD_ERRORS as e:
                     # Same give-up-on-this-message reasoning as the _do_edit()
                     # flood handler below: the flood is account-wide, so a
                     # sibling config's filter chain would just hit it again.
@@ -1885,8 +1662,8 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
                             entity=outgoing_message.mirror_channel,
                             message=outgoing_message.mirror_id,
                             text=text,
-                            # `[]`, never `None`: a None would make edit_message
-                            # run the raw text through the client's markdown parse_mode.
+                            # `[]`, never `None`: a None would let a client parse_mode
+                            # (Telethon defaults to markdown) reformat the raw text.
                             formatting_entities=entities or [],
                             file=filtered_message.media if sends_file else None,
                             link_preview=isinstance(
@@ -1946,71 +1723,11 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
                                 f"replaced but NOT recorded in DB: {type(e).__name__}: {e}"
                             )
 
-                try:
-                    await _do_edit()
-                except errors.MessageNotModifiedError:
-                    self._logger.warning(
-                        f"Suppressed MessageNotModifiedError for message "
-                        f"{outgoing_message.mirror_channel}#{outgoing_message.mirror_id}"
-                    )
-                except errors.FileReferenceExpiredError:
-                    # Refetch the source message for a fresh file_reference
-                    # (the one grabbed when the edit was dispatched went stale
-                    # before send) and retry once, same contract as
-                    # new_message/new_album's _send_with_reference_refresh.
-                    try:
-                        fresh_media = await fetch_fresh_media(
-                            self._client, chat_id, message.id
-                        )
-                    except Exception as e:
-                        self._logger.error(
-                            f"Error while editing message "
-                            f"{outgoing_message.mirror_channel}#{outgoing_message.mirror_id}. "
-                            f"FileReferenceExpiredError: refetch failed. "
-                            f"{type(e).__name__}: {e}"
-                        )
-                    else:
-                        if fresh_media is None:
-                            self._logger.error(
-                                f"Error while editing message "
-                                f"{outgoing_message.mirror_channel}#{outgoing_message.mirror_id}. "
-                                f"FileReferenceExpiredError: source {message_link} "
-                                f"is gone, can't refresh file_reference"
-                            )
-                        else:
-                            filtered_message.media = fresh_media
-                            # Also refresh the shared source message: every
-                            # remaining outgoing_message/config for it copies
-                            # from `message`, and would otherwise redo this
-                            # same refetch against the same stale reference
-                            # once per target — same reasoning as
-                            # new_message/new_album's _apply_fresh_message_media.
-                            message.media = fresh_media
-                            try:
-                                await _do_edit()
-                            except errors.MessageNotModifiedError:
-                                self._logger.warning(
-                                    f"Suppressed MessageNotModifiedError for message "
-                                    f"{outgoing_message.mirror_channel}#{outgoing_message.mirror_id}"
-                                )
-                            except (
-                                errors.FloodWaitError, errors.FloodPremiumWaitError,
-                            ) as e:
-                                # Same give-up-on-this-message reasoning as the
-                                # primary _do_edit() attempt's flood handler below.
-                                self._logger.warning(
-                                    f"FloodWait while editing message "
-                                    f"{outgoing_message.mirror_channel}#{outgoing_message.mirror_id} "
-                                    f"after file_reference refresh. {type(e).__name__}: {e}"
-                                )
-                                break
-                            except Exception as e:
-                                self._logger.error(
-                                    f"Error while editing message "
-                                    f"{outgoing_message.mirror_channel}#{outgoing_message.mirror_id} "
-                                    f"after file_reference refresh. {type(e).__name__}: {e}"
-                                )
-
+                # One retry after a FileReferenceExpiredError: refetch the
+                # source message for a fresh file_reference (the one grabbed
+                # when the edit was dispatched went stale before send), same
+                # contract as new_message/new_album's _send_with_reference_refresh.
+                #
                 # FloodWaitError is deliberately NOT special-cased to propagate
                 # here (unlike new_message/new_album): edit_message is only
                 # reachable from the live on_edit_message handler and from
@@ -2019,25 +1736,58 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
                 # edit for every other, un-flooded outgoing_message in this
                 # same loop, with no compensating benefit. A sibling config
                 # (see _config_for_topic's docstring), when one exists, is NOT
-                # worth trying here: flood_sleep_threshold=300 means only
-                # waits long enough to reach this handler do, and Telegram's
-                # edit flood limit isn't scoped per sibling target — an
-                # immediate retry on the same client would almost certainly
-                # burn another request into the same active flood window.
-                # Give up on this outgoing_message entirely instead.
-                except (errors.FloodWaitError, errors.FloodPremiumWaitError) as e:
-                    self._logger.warning(
-                        f"FloodWait while editing message "
-                        f"{outgoing_message.mirror_channel}#{outgoing_message.mirror_id}. "
-                        f"{type(e).__name__}: {e}"
-                    )
+                # worth trying either (the `break` below): flood_sleep_threshold
+                # =300 means only waits long enough to reach this handler do,
+                # and Telegram's edit flood limit isn't scoped per sibling
+                # target — an immediate retry on the same client would almost
+                # certainly burn another request into the same active flood
+                # window.
+                target = f"{outgoing_message.mirror_channel}#{outgoing_message.mirror_id}"
+                for suffix in ("", " after file_reference refresh"):
+                    try:
+                        await _do_edit()
+                    except errors.MessageNotModifiedError:
+                        self._logger.warning(
+                            f"Suppressed MessageNotModifiedError for message {target}"
+                        )
+                    except errors.FileReferenceExpiredError as e:
+                        if suffix:
+                            self._logger.error(
+                                f"Error while editing message {target}{suffix}. "
+                                f"{type(e).__name__}: {e}"
+                            )
+                            break
+                        try:
+                            fresh_media = await self._refetch_media(
+                                chat_id, [message.id], message_link,
+                                f"Error while editing message {target}",
+                                lambda line, _reason: self._logger.error(line),
+                            )
+                        except FLOOD_ERRORS as flood:
+                            self._logger.error(
+                                f"Error while editing message {target}. "
+                                f"FileReferenceExpiredError: refetch failed. "
+                                f"{type(flood).__name__}: {flood}"
+                            )
+                            break
+                        if fresh_media is None:
+                            break
+                        filtered_message.media = message.media = fresh_media[0]
+                        # (the shared source message too: every remaining
+                        # outgoing_message/config copies from `message` — same
+                        # reasoning as _send_message_to's apply_fresh_media)
+                        continue
+                    except FLOOD_ERRORS as e:
+                        self._logger.warning(
+                            f"FloodWait while editing message {target}{suffix}. "
+                            f"{type(e).__name__}: {e}"
+                        )
+                    except Exception as e:
+                        self._logger.error(
+                            f"Error while editing message {target}{suffix}. "
+                            f"{type(e).__name__}: {e}"
+                        )
                     break
-                except Exception as e:
-                    self._logger.error(
-                        f"Error while editing message "
-                        f"{outgoing_message.mirror_channel}#{outgoing_message.mirror_id}. "
-                        f"{type(e).__name__}: {e}"
-                    )
 
                 break  # edit each mirror message once regardless of how many configs exist
 
@@ -2265,6 +2015,11 @@ class NoticeLogHandler(logging.Handler):
         if self._held_timer is None and not self._loop.is_closed():
             self._held_timer = self._loop.call_later(self._HELD_BACK_SEC, self._send_held_back)
 
+    def _held_back_line(self, lead: bool) -> str:
+        """The count held back: a notice of its own (``lead``), or after another's text."""
+        what = f"{self._held_back} сообщ. не отправлено, чтобы не засыпать чат, — они в журнале."
+        return f"⚠️ Ещё {what}" if lead else f"…и ещё {what}"
+
     def _send_held_back(self) -> None:
         self._held_timer = None
         if not self._held_back:
@@ -2272,7 +2027,7 @@ class NoticeLogHandler(logging.Handler):
         if not self._can_send():
             self._held_timer = self._loop.call_later(self._HELD_BACK_SEC, self._send_held_back)
             return
-        msg = f"⚠️ Ещё {self._held_back} сообщ. не отправлено, чтобы не засыпать чат, — они в журнале."
+        msg = self._held_back_line(lead=True)
         self._held_back = 0
         self._dispatch(msg)
 
@@ -2285,7 +2040,7 @@ class NoticeLogHandler(logging.Handler):
             return
         msg = f"{text} (×{count})" if count > 1 else text
         if self._held_back:
-            msg += f"\n\n…и ещё {self._held_back} сообщ. не отправлено, чтобы не засыпать чат, — они в журнале."
+            msg += "\n\n" + self._held_back_line(lead=False)
             self._held_back = 0
         self._dispatch(msg)
 
@@ -2304,11 +2059,7 @@ class NoticeLogHandler(logging.Handler):
             count = self._counts.pop(text, 1)
             lines.append(f"{text} (×{count})" if count > 1 else text)
         if self._held_back:
-            lines.append(
-                f"…и ещё {self._held_back} сообщ. не отправлено, чтобы не засыпать чат, — они в журнале."
-                if lines else
-                f"⚠️ Ещё {self._held_back} сообщ. не отправлено, чтобы не засыпать чат, — они в журнале."
-            )
+            lines.append(self._held_back_line(lead=not lines))
             self._held_back = 0
         if lines:
             self._dispatch("\n\n".join(lines))
@@ -2354,7 +2105,6 @@ class EventHandlers:
             self.on_deleted_message, events.MessageDeleted(chats=chats)
         )
         self._processor = processor
-        self._client = client
         self._notifier = notifier
 
         if notifier is not None:
@@ -2386,17 +2136,9 @@ class EventHandlers:
             )
 
     def event_message_link(self: "EventHandlers", event: EventLike) -> str:
-        """Get link to event message"""
-
-        incoming_message_id: int
-        if isinstance(event, (events.NewMessage.Event, events.MessageEdited.Event)):
-            incoming_message_id = event.message.id
-        elif isinstance(event, events.Album.Event):
-            incoming_message_id = event.messages[0].id
-        else:  # events.MessageDeleted.Event
-            incoming_message_id = event.deleted_id
-
-        return private_message_link(event.chat_id, incoming_message_id)
+        """Link to a new or edited message, or to an album's first one."""
+        message = event.messages[0] if isinstance(event, events.Album.Event) else event.message
+        return private_message_link(event.chat_id, message.id)
 
     async def on_new_message(
         self: "EventHandlers", event: events.NewMessage.Event
@@ -2484,7 +2226,7 @@ class Mirroring:
         chat_mapping: Dict[int, Dict[int, List[DirectionConfig]]],
         database: Database,
         client: TelegramClient,
-        logger: Optional[Union[str, logging.Logger]] = None,
+        logger: logging.Logger,
         broadcast_channel: Optional[int] = None,
         notifier: Optional[BotNotifier] = None,
         chat_names_key: Optional[str] = None,
@@ -2497,7 +2239,7 @@ class Mirroring:
             chat_mapping (`Dict[int, Dict[int, List[DirectionConfig]]]`): Chats mappings
             database (`Database`): Message IDs storage
             client (`TelegramClient`): The account: receives and sends
-            logger (`str` | `logging.Logger`, optional): Logger. Defaults to None.
+            logger (`logging.Logger`): Logger
             broadcast_channel (`int`, optional): Broadcast channel ID to sync on startup.
             notifier (`BotNotifier`, optional): The panel's admins: they get the
                 mirror's warnings and errors and its account's private messages.
@@ -2509,7 +2251,7 @@ class Mirroring:
                 with the mirror — the history copied at a drip's pace
                 (``telemirror.past.drip_history``).
         """
-        logger = _resolve_logger(logger)
+        set_album_event_timeout(delay_sec=_ALBUM_EVENT_DELAY_SEC)
 
         self._chat_mapping = chat_mapping
         self._chat_names_key = chat_names_key
@@ -2589,43 +2331,26 @@ class Mirroring:
         def _edit_ts(msg: types.Message) -> Optional[int]:
             return int(msg.edit_date.timestamp()) if msg.edit_date else None
 
-        async def process_single(msg: types.Message) -> None:
-            nonlocal sent, edited
-            ets = _edit_ts(msg)
-            if msg.id not in synced:
-                await self._processor.new_message(bc, msg, _msg_link(msg.id))
-                await self._database.set_broadcast_sync(bc, msg.id, ets)
-                sent += 1
-            elif ets is not None and ets > (synced.get(msg.id) or 0):
-                await self._processor.edit_message(bc, msg, _msg_link(msg.id))
-                await self._database.set_broadcast_sync(bc, msg.id, ets)
-                edited += 1
-
-        async def process_album(album: List[types.Message]) -> None:
-            nonlocal sent, edited
-            first = album[0]
-            if first.id not in synced:
-                await self._processor.new_album(bc, album, _msg_link(first.id))
-                for m in album:
-                    await self._database.set_broadcast_sync(bc, m.id, _edit_ts(m))
-                sent += 1
-            else:
-                for m in album:
-                    ets = _edit_ts(m)
-                    if ets is not None and ets > (synced.get(m.id) or 0):
-                        await self._processor.edit_message(bc, m, _msg_link(m.id))
-                        await self._database.set_broadcast_sync(bc, m.id, ets)
-                        edited += 1
-
         async for group in iter_message_groups(
             client.iter_messages(bc, reverse=True)
         ):
-            if isinstance(group, list):
-                seen.update(m.id for m in group)
-                await process_album(group)
-            else:
-                seen.add(group.id)
-                await process_single(group)
+            items = group if isinstance(group, list) else [group]
+            first = items[0]
+            seen.update(m.id for m in items)
+            if first.id not in synced:
+                if isinstance(group, list):
+                    await self._processor.new_album(bc, items, _msg_link(first.id))
+                else:
+                    await self._processor.new_message(bc, first, _msg_link(first.id))
+                await self._database.set_broadcast_sync(bc, {m.id: _edit_ts(m) for m in items})
+                sent += 1
+                continue
+            for m in items:
+                ets = _edit_ts(m)
+                if ets is not None and ets > (synced.get(m.id) or 0):
+                    await self._processor.edit_message(bc, m, _msg_link(m.id))
+                    await self._database.set_broadcast_sync(bc, {m.id: ets})
+                    edited += 1
 
         deleted = list(synced.keys() - seen)
         if deleted:
@@ -2700,7 +2425,7 @@ class Mirroring:
             for entry in entries:
                 try:
                     await self._retry(client, entry)
-                except (errors.FloodWaitError, errors.FloodPremiumWaitError) as e:
+                except FLOOD_ERRORS as e:
                     self._logger.warning(
                         f"[Retry]: Telegram asks to wait {e.seconds} s — stopped; "
                         f"the posts left stay in the list, try again later"
@@ -2715,7 +2440,7 @@ class Mirroring:
         chat, ids, link = entry["chat"], entry["ids"], entry["link"]
         try:
             messages = [m for m in await client.get_messages(chat, ids=ids) if m is not None]
-        except (errors.FloodWaitError, errors.FloodPremiumWaitError):
+        except FLOOD_ERRORS:
             raise
         except Exception as e:
             self._logger.warning(f"[Retry]: can't read {link} in the source: {type(e).__name__}: {e}")
@@ -2748,17 +2473,7 @@ class Mirroring:
 
             await connect_with_timeout(client, self.CONNECT_TIMEOUT_SEC)
 
-            me = await client.get_me()
-            if me is None:
-                raise RuntimeError(
-                    "There is no authorization for the user, "
-                    "try restart or sign in again (python -m telemirror.login)"
-                )
-
-            at_username = f" (@{me.username})" if getattr(me, "username", None) else ""
-            self._logger.info(
-                f"Logged in as {utils.get_display_name(me)}{at_username}"
-            )
+            await logged_in(client, self._logger)
 
             # Auth confirmed — the service is up. Tell systemd (Type=notify) now,
             # before the potentially slow broadcast sync, and start pinging the
@@ -2893,82 +2608,3 @@ class Mirroring:
             fail_streak=self.WATCHDOG_PROBE_FAIL_STREAK,
             on_healthy=warn_on_silence,
         )
-
-
-class Telemirror:
-    def __init__(
-        self: "Telemirror",
-        api_id: str,
-        api_hash: str,
-        session_string: str,
-        chat_mapping: Dict[int, Dict[int, List[DirectionConfig]]],
-        database: Database,
-        logger: Optional[Union[str, logging.Logger]] = None,
-        api_device_model: Optional[str] = None,
-        api_system_version: Optional[str] = None,
-        api_app_version: Optional[str] = None,
-        api_lang_pack: Optional[str] = None,
-        api_system_lang_code: Optional[str] = None,
-        broadcast_channel: Optional[int] = None,
-        notifier: Optional[BotNotifier] = None,
-        chat_names_key: Optional[str] = None,
-        sink: Optional[LiveSink] = None,
-        history: Optional[Callable[[TelegramClient, "EventProcessor"], Coroutine[Any, Any, None]]] = None,
-    ):
-        """Telemirror
-
-        Args:
-            api_id (`str`): Telegram API id
-            api_hash (`str`): Telegram API hash
-            session_string (`str`): Telegram (telethon) session string
-            chat_mapping (`Dict[int, Dict[int, List[DirectionConfig]]]`): Chats mappings
-            database (`Database`): Message IDs storage
-            logger (`str` | `logging.Logger`, optional): Logger. Defaults to None.
-            api_device_model (`str`, optional): Telegram API device model. Defaults to `platform.uname().release`
-            api_system_version (`str`, optional): Telegram API system version. Defaults to `platform.uname().machine`
-            api_app_version (`str`, optional): Telegram API app version. Defaults to `telethon.version.__version__`
-            api_lang_pack (`str`, optional): initConnection lang_pack (from a .jsession file). Defaults to None
-            api_system_lang_code (`str`, optional): initConnection system_lang_code (from a .jsession file). Defaults to Telethon's
-            broadcast_channel (`int`, optional): Broadcast channel ID to sync on startup. Defaults to None.
-            notifier (`BotNotifier`, optional): The panel's admins, for the mirror's notices. Defaults to None.
-            chat_names_key (`str`, optional): The project whose ``chats.json`` gets the chats' titles. Defaults to None.
-            sink (`LiveSink`, optional): The project's counters and posts to copy again. Defaults to None.
-            history (optional): The drip's history copy, run beside the mirror. Defaults to None.
-        """
-        set_album_event_timeout(delay_sec=_ALBUM_EVENT_DELAY_SEC)
-
-        # connection_retries=1000 keeps auto-reconnecting through a long outage
-        # instead of exiting; the watchdog (Mirroring.WATCHDOG_DISCONNECT_GRACE_SEC)
-        # is what bounds how long we wait before a fresh-process restart.
-        client = build_telegram_client(
-            session_string,
-            api_id,
-            api_hash,
-            device_model=api_device_model,
-            system_version=api_system_version,
-            app_version=api_app_version,
-            lang_pack=api_lang_pack,
-            system_lang_code=api_system_lang_code,
-            connection_retries=1000,
-            retry_delay=5,
-        )
-
-        logger = _resolve_logger(logger)
-
-        self._logger = logger
-
-        self._mirroring = Mirroring(
-            chat_mapping=chat_mapping,
-            database=database,
-            client=client,
-            logger=logger,
-            broadcast_channel=broadcast_channel,
-            notifier=notifier,
-            chat_names_key=chat_names_key,
-            sink=sink,
-            history=history,
-        )
-
-    async def run(self: "Telemirror") -> None:
-        """Start channels mirroring"""
-        await self._mirroring.run()

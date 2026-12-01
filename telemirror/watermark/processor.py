@@ -38,9 +38,7 @@ _EVEN_CROP = "crop=trunc(iw/2)*2:trunc(ih/2)*2"
 # 300 MB file on the 1-vCPU host (5 runs, +0.1…1.2 s).
 _FASTSTART = ("-movflags", "+faststart")
 
-_template_cache: dict[
-    str, Optional[tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]]
-] = {}
+_template_cache: dict[str, Optional[np.ndarray]] = {}
 _stamp_cache: dict[str, "Image.Image"] = {}
 _lama: Optional[object] = None
 _lama_lock = threading.Lock()
@@ -166,9 +164,8 @@ def _gradient_magnitude(gray: np.ndarray) -> np.ndarray:
     return cv2.normalize(mag, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)  # type: ignore[call-overload]  # cv2 stubs don't cover dst=None
 
 
-def _load_template(
-    path: str,
-) -> Optional[tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]]:
+def _load_template(path: str) -> Optional[np.ndarray]:
+    """The template's gradient features (what detection matches against)."""
     if path not in _template_cache:
         raw = cv2.imread(path, cv2.IMREAD_UNCHANGED)
         if raw is None:
@@ -185,15 +182,8 @@ def _load_template(
                 _template_cache[path] = None
                 return None
             raise FileNotFoundError(f"Watermark template not found: {path}")
-        if raw.ndim == 3 and raw.shape[2] == 4:
-            alpha = raw[:, :, 3]
-            bgr = raw[:, :, :3]
-        else:
-            alpha = None
-            bgr = raw
-        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-        feat = _gradient_magnitude(gray)
-        _template_cache[path] = (feat, gray, alpha)
+        bgr = raw[:, :, :3] if raw.ndim == 3 and raw.shape[2] == 4 else raw  # alpha dropped
+        _template_cache[path] = _gradient_magnitude(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY))
     return _template_cache[path]
 
 
@@ -202,10 +192,9 @@ def _run_detection(
     config: WatermarkConfig,
 ) -> tuple[float, float, Optional[tuple[int, int, int, int]]]:
     """Returns (score, scale, bbox) where bbox is None if score < match_threshold."""
-    template = _load_template(config.template_path)
-    if template is None:
+    tmpl_feat = _load_template(config.template_path)
+    if tmpl_feat is None:
         return 0.0, 0.0, None
-    tmpl_feat, _tmpl_gray, _alpha = template
     img_gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
     img_feat = _gradient_magnitude(img_gray)
     img_h, img_w = img_feat.shape
@@ -260,10 +249,9 @@ def _get_lama():
     return _lama
 
 
-def remove_watermark_from_image(
-    image_bytes: bytes,
-    config: WatermarkConfig,
-) -> Optional[bytes]:
+def _inpaint(image_bytes: bytes, config: WatermarkConfig) -> Optional["Image.Image"]:
+    """The photo (RGB) with the detected watermark inpainted; None when there's
+    none, or it can't be removed."""
     arr = np.frombuffer(image_bytes, np.uint8)
     image = cv2.imdecode(arr, cv2.IMREAD_COLOR)
     if image is None:
@@ -286,11 +274,19 @@ def remove_watermark_from_image(
     mask_pil = Image.fromarray(mask)
 
     try:
-        result_pil = _get_lama()(image_pil, mask_pil)
+        return _get_lama()(image_pil, mask_pil)
     except ModuleNotFoundError:
         logger.warning("LaMa unavailable (torch not installed) — skipping inpainting")
         return None
 
+
+def remove_watermark_from_image(
+    image_bytes: bytes,
+    config: WatermarkConfig,
+) -> Optional[bytes]:
+    result_pil = _inpaint(image_bytes, config)
+    if result_pil is None:
+        return None
     result_bgr = cv2.cvtColor(np.array(result_pil), cv2.COLOR_RGB2BGR)
     ok, buf = cv2.imencode(".jpg", result_bgr, [cv2.IMWRITE_JPEG_QUALITY, 92])
     if not ok:
@@ -298,12 +294,9 @@ def remove_watermark_from_image(
     return buf.tobytes()
 
 
-def remove_watermark_from_video(
-    video_path: str,
-    config: WatermarkConfig,
-    output_path: str,
-    cancel: Optional[threading.Event] = None,
-) -> bool:
+def _delogo_filter(video_path: str, config: WatermarkConfig) -> tuple[Optional[str], float]:
+    """(``delogo=…`` over the watermark detected on a sample frame 10% in — None
+    when there's none, or it's at the very edge; the clip's duration)."""
     cap = cv2.VideoCapture(video_path)
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     fps = cap.get(cv2.CAP_PROP_FPS) or 0.0
@@ -312,13 +305,14 @@ def remove_watermark_from_video(
     ok, frame = cap.read()
     cap.release()
 
+    duration = total / fps if fps > 0 else 0.0
     if not ok or frame is None:
         logger.warning("Could not read sample frame from video: %s", video_path)
-        return False
+        return None, duration
 
     bbox = _detect_watermark(frame, config)
     if bbox is None:
-        return False
+        return None, duration
 
     fh, fw = frame.shape[:2]
     d = config.inpaint_dilate_px
@@ -329,12 +323,21 @@ def remove_watermark_from_video(
     h = min(fh - y - 1, h + 2 * d)
     if w <= 0 or h <= 0:  # a detection at the very edge: delogo needs a box inside the frame
         logger.info("watermark box %s is outside the %dx%d frame — left as is", bbox, fw, fh)
-        return False
+        return None, duration
+    return f"delogo=x={x}:y={y}:w={w}:h={h}", duration
 
-    delogo = f"delogo=x={x}:y={y}:w={w}:h={h},{_EVEN_CROP}"
-    duration = total / fps if fps > 0 else 0.0
+
+def remove_watermark_from_video(
+    video_path: str,
+    config: WatermarkConfig,
+    output_path: str,
+    cancel: Optional[threading.Event] = None,
+) -> bool:
+    delogo, duration = _delogo_filter(video_path, config)
+    if delogo is None:
+        return False
     cmd = [
-        "ffmpeg", "-y", "-i", video_path, "-vf", delogo, "-c:a", "copy",
+        "ffmpeg", "-y", "-i", video_path, "-vf", f"{delogo},{_EVEN_CROP}", "-c:a", "copy",
         *_FASTSTART, output_path,
     ]
     code, err = _run_ffmpeg(cmd, _ffmpeg_timeout(duration), cancel)
@@ -363,8 +366,12 @@ async def async_remove_watermark_from_video(
 def stamp_watermark_on_image(
     image_bytes: bytes,
     config: WatermarkConfig,
+    remove: bool = False,
 ) -> bytes:
-    img = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
+    """Our stamp on the photo; ``remove``: the detected watermark inpainted
+    first — one decode and one JPEG encode for both steps."""
+    cleaned = _inpaint(image_bytes, config) if remove else None
+    img = (cleaned if cleaned is not None else Image.open(io.BytesIO(image_bytes))).convert("RGBA")
     wm = _load_stamp(config.stamp_watermark_path)
 
     img_w, img_h = img.size
@@ -406,7 +413,12 @@ def stamp_watermark_on_video(
     config: WatermarkConfig,
     output_path: str,
     cancel: Optional[threading.Event] = None,
+    remove: bool = False,
 ) -> bool:
+    """Our stamp on the video (libx264 at the configured preset/crf);
+    ``remove``: the detected watermark delogo'd in the same encode — one pass,
+    not two. If that encode fails, the video is stamped without delogo, as
+    when removal itself fails."""
     cap = cv2.VideoCapture(video_path)
     fw = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     fh = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
@@ -427,42 +439,53 @@ def stamp_watermark_on_video(
     x = random.randint(10, max(10, fw - wm_w - 10))
     y = random.randint(10, max(10, fh - wm_h - 10))
 
-    filter_complex = (
-        f"[1:v]scale={wm_w}:{wm_h},format=rgba,"
-        f"colorchannelmixer=aa={config.stamp_opacity}[wm];"
-        f"[0:v][wm]overlay={x}:{y},{_EVEN_CROP}"
-    )
-    cmd = [
-        "ffmpeg", "-y",
-        "-i", video_path,
-        "-i", config.stamp_watermark_path,
-        "-filter_complex", filter_complex,
-        "-c:v", "libx264",
-        "-preset", config.stamp_video_preset,
-        "-crf", str(config.stamp_video_crf),
-        "-pix_fmt", "yuv420p",
-        "-c:a", "copy",
-        *_FASTSTART,
-        output_path,
-    ]
-    code, err = _run_ffmpeg(cmd, _ffmpeg_timeout(duration), cancel)
-    if code != 0:
+    delogo = _delogo_filter(video_path, config)[0] if remove else None
+    # delogo'd then stamped in one encode; on failure, stamped alone
+    for delogo_step in ([f"[0:v]{delogo}[v];", ""] if delogo else [""]):
+        filter_complex = (
+            f"{delogo_step}[1:v]scale={wm_w}:{wm_h},format=rgba,"
+            f"colorchannelmixer=aa={config.stamp_opacity}[wm];"
+            f"{'[v]' if delogo_step else '[0:v]'}[wm]overlay={x}:{y},{_EVEN_CROP}"
+        )
+        cmd = [
+            "ffmpeg", "-y",
+            "-i", video_path,
+            "-i", config.stamp_watermark_path,
+            "-filter_complex", filter_complex,
+            "-c:v", "libx264",
+            "-preset", config.stamp_video_preset,
+            "-crf", str(config.stamp_video_crf),
+            "-pix_fmt", "yuv420p",
+            "-c:a", "copy",
+            *_FASTSTART,
+            output_path,
+        ]
+        code, err = _run_ffmpeg(cmd, _ffmpeg_timeout(duration), cancel)
+        if code == 0:
+            return True
+        if cancel is not None and cancel.is_set():  # cancelled: no second encode
+            return False
         logger.error("ffmpeg overlay failed (code %d): %s", code, err.decode(errors="replace"))
-        return False
-    return True
+    return False
 
 
 async def async_stamp_watermark_on_image(
     image_bytes: bytes,
     config: WatermarkConfig,
+    remove: bool = False,
 ) -> bytes:
     async with _photo_jobs:
-        return await asyncio.get_running_loop().run_in_executor(None, stamp_watermark_on_image, image_bytes, config)
+        return await asyncio.get_running_loop().run_in_executor(
+            None, stamp_watermark_on_image, image_bytes, config, remove
+        )
 
 
 async def async_stamp_watermark_on_video(
     video_path: str,
     config: WatermarkConfig,
     output_path: str,
+    remove: bool = False,
 ) -> bool:
-    return await _ffmpeg_job(stamp_watermark_on_video, video_path, config, output_path)
+    return await _ffmpeg_job(
+        functools.partial(stamp_watermark_on_video, remove=remove), video_path, config, output_path
+    )

@@ -106,7 +106,7 @@ class _Runner:
 
 
 def test_db_and_health_are_closed_when_the_mirror_fails_to_build(monkeypatch):
-    """Telemirror(...) raising (a bad session string…) must still close the
+    """The client failing to build (a bad session string…) must still close the
     opened database and stop the health endpoint."""
     closed = []
 
@@ -116,12 +116,12 @@ def test_db_and_health_are_closed_when_the_mirror_fails_to_build(monkeypatch):
     async def health(host, port):
         return _Runner()
 
-    def broken(**kwargs):
+    def broken(*args, **kwargs):
         raise ValueError("bad session")
 
     monkeypatch.setattr(InMemoryDatabase, "close", fake_close)
     monkeypatch.setattr(live, "serve_health_endpoint", health)
-    monkeypatch.setattr(live, "Telemirror", broken)
+    monkeypatch.setattr(live, "build_telegram_client", broken)
     _Runner.cleaned = 0
     with pytest.raises(ValueError, match="bad session"):
         run(live.run_telemirror(**_kwargs()))

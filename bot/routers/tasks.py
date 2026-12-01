@@ -27,11 +27,11 @@ async def tasks_view(message: Message, edit: bool, nav: NavCB, *, sysd: Systemd,
         await show(message, edit, "tsk", body=texts.SYSTEMD_UNAVAILABLE, note=note)
         return
     shown = []  # a replay / a task only while it runs or after a failure — the mirror always
-    for p in list_projects():
-        for kind, unit in enumerate(p.units):
-            st = await status.unit_state(sysd, unit)
-            if unit == p.live_unit or (st and (st.running or st.active == "failed")):
-                shown.append((p, kind, unit, st))
+    units = [(p, kind, unit) for p in list_projects() for kind, unit in enumerate(p.units)]
+    states = await status.unit_states(sysd, [unit for _, _, unit in units])
+    for (p, kind, unit), st in zip(units, states, strict=True):
+        if unit == p.live_unit or (st and (st.running or st.active == "failed")):
+            shown.append((p, kind, unit, st))
     page = nav.pg % pages(len(shown), settings.PAGE_SIZE)
     lines, items = [], []
     for n, (p, kind, unit, st) in enumerate(shown):

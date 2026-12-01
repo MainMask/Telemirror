@@ -88,3 +88,31 @@ def test_errors_surface(demo):
         run(sd.start(demo.live_unit))
     # journalctl --grep with no match exits 1 — that's "no lines", not an error
     assert run(Systemd(runner=_Recorder(rc=1, out="")).journal(demo.live_unit, 5, grep="x")) == ""
+
+
+def test_show_many_is_one_call_in_argument_order(demo, monkeypatch):
+    """The watcher's round: every unit in one systemctl call, each project's
+    file read once to check its units."""
+    loads = []
+    real = projects.load_project
+    monkeypatch.setattr("bot.systemd.load_project", lambda key: loads.append(key) or real(key))
+    rec = _Recorder(out=SHOW_ACTIVE + "\n" + SHOW_NEVER_RAN + "\n" + SHOW_ACTIVE)
+    states = run(Systemd(runner=rec).show_many(list(demo.units)))
+    assert len(rec.calls) == 1 and rec.calls[0][2:5] == list(demo.units)
+    assert [st.running for st in states] == [True, False, True]
+    assert loads == ["demo"]
+
+
+def test_show_many_refuses_a_short_answer(demo):
+    rec = _Recorder(out=SHOW_ACTIVE)
+    with pytest.raises(SystemdError):
+        run(Systemd(runner=rec).show_many(list(demo.units)))
+
+
+def test_a_unit_that_fails_its_check_doesnt_hide_the_others(demo):
+    """Its project deleted meanwhile: that unit alone is unknown, the rest are asked one by one."""
+    from bot import status
+
+    rec = _Recorder(out=SHOW_ACTIVE)
+    states = run(status.unit_states(Systemd(runner=rec), ["telemirror@ghost.service", demo.live_unit]))
+    assert states[0] is None and states[1].running

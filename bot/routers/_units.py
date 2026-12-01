@@ -50,7 +50,8 @@ def state_text(project: Project, unit: str, st: Optional[UnitState]) -> str:
     return f"{texts.state_icon(active)} {state}"
 
 
-async def _last_progress(sysd: Systemd, unit: str, st: Optional[UnitState]) -> str:
+async def last_progress(sysd: Systemd, unit: str, st: Optional[UnitState]) -> str:
+    """The last progress line of the unit's current run ("" — none, or not running)."""
     if st is None or not st.running or not st.invocation:
         return ""
     try:
@@ -59,18 +60,21 @@ async def _last_progress(sysd: Systemd, unit: str, st: Optional[UnitState]) -> s
         return ""
 
 
-async def progress(sysd: Systemd, unit: str, st: Optional[UnitState]) -> str:
-    """The last history-replay progress line of the current run, verbatim."""
-    line = await _last_progress(sysd, unit, st)
+def progress_text(line: str) -> str:
+    """A `last_progress` line, verbatim."""
     return f"<b>Сейчас:</b> <code>{esc(mask(line))}</code>" if line else ""
 
 
-async def drip_state(sysd: Systemd, unit: str, st: Optional[UnitState]) -> Tuple[str, str]:
+async def progress(sysd: Systemd, unit: str, st: Optional[UnitState]) -> str:
+    """The last history-replay progress line of the current run, verbatim."""
+    return progress_text(await last_progress(sysd, unit, st))
+
+
+def drip_kind(line: str) -> Tuple[str, str]:
     """The running mirror's drip by its run's last journal line: "done",
     "stopped" (gave up — tried again next start), "idle" (no drip line in this
     run: just started, or a pace set since its start) or "" (under way), and
     how many of its pairs are done then ("3 из 29"; "" — not said yet)."""
-    line = await _last_progress(sysd, unit, st)
     if "[PastMode]" not in line:
         return "idle", ""
     if line.endswith(DRIP_DONE):
@@ -81,10 +85,9 @@ async def drip_state(sysd: Systemd, unit: str, st: Optional[UnitState]) -> Tuple
     return "", f"{m[1]} из {m[2]}" if m else ""
 
 
-async def dripping(sysd: Systemd, unit: str, st: Optional[UnitState]) -> bool:
-    """The mirror's run is copying a history at a pace now (not done, not given up)."""
-    line = await _last_progress(sysd, unit, st)
-    return "[PastMode]" in line and not line.endswith(DRIP_DONE) and DRIP_STOPPED not in line
+async def drip_state(sysd: Systemd, unit: str, st: Optional[UnitState]) -> Tuple[str, str]:
+    """`drip_kind` of the unit's current run."""
+    return drip_kind(await last_progress(sysd, unit, st))
 
 
 def pause_text(holders: list, mirror: bool = False) -> str:
@@ -134,7 +137,7 @@ async def launch(callback: CallbackQuery, sysd: Systemd, runtime: Runtime, proje
         await turns.start(sysd, runtime, project, unit, restart=restart)
     except SystemdError as e:
         logger.error("panel: starting %s failed: %s", unit, e)
-        await stale_tap(callback, texts.SYSTEMD_ERROR.format(detail=str(e)[:150]))
+        await stale_tap(callback, texts.systemd_error(e))
         return False
     await callback.answer(texts.COMMAND_SENT)
     return True
@@ -185,7 +188,7 @@ async def do_stop(callback: CallbackQuery, action: dict, state: FSMContext, proj
             # the mirror is turned off for good (not on the next boot either); a run just stops
             await (sysd.disable(unit) if unit == project.live_unit else sysd.stop(unit))
         except SystemdError as e:
-            await stale_tap(callback, texts.SYSTEMD_ERROR.format(detail=str(e)[:150]))
+            await stale_tap(callback, texts.systemd_error(e))
             return
         await callback.answer(texts.COMMAND_SENT)
     await open_screen(NavCB.unpack(action["back"]), message_of(callback), True, deps,

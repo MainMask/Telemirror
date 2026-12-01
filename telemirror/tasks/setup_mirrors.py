@@ -9,6 +9,7 @@ from collections import defaultdict
 from pathlib import Path
 
 import yaml
+from telethon import utils
 from telethon.tl.functions.channels import (
     CreateChannelRequest,
     DeleteChannelRequest,
@@ -23,8 +24,11 @@ from telethon.tl.functions.messages import (
 from telethon.tl.types import ChatPhotoEmpty, InputChatUploadedPhoto
 
 from telemirror.account import open_account
+from telemirror.config import _parse_chat_topic
+from telemirror.misc.topics import GENERAL_TOPIC_ID
 from telemirror.projects import REPO_DIR
 from telemirror.tasks._common import (
+    confirm,
     entity_type,
     fetch_all_topics,
     safe_call,
@@ -191,8 +195,25 @@ def find_recipient(expected: str, recipients: dict):
     return None
 
 
+def _pair_status(donor, recipients) -> tuple:
+    """``(expected title, recipient or None, ok, note for a missing one)``."""
+    expected = to_citadel(donor.title)
+    dtype = entity_type(donor.entity)
+    rec = find_recipient(expected, recipients)
+    if rec and entity_type(rec.entity) == dtype:
+        return expected, rec, True, ""
+    found = entity_type(rec.entity) if rec else None
+    return expected, rec, False, f" (found as {found}, not {dtype})" if found else " (not found)"
+
+
+def _match_topic(d_topic, r_general, r_by_title):
+    """The recipient's topic for a donor's: General is #1 on both sides, the rest by title."""
+    return r_general if d_topic.id == GENERAL_TOPIC_ID else r_by_title.get(d_topic.title)
+
+
 def full_id(entity) -> int:
-    return int(f"-100{entity.id}")
+    """The marked id the config uses (-100… for a channel/supergroup, -… for a basic group)."""
+    return utils.get_peer_id(entity)
 
 
 def get_all_donors(dialogs) -> list:
@@ -242,7 +263,7 @@ async def _sync_forum_topics(client, donor_e, recip_e, *, enable_forum: bool) ->
     donor_topics = await fetch_all_topics(client, donor_e)
     recip_titles = {t.title for t in await fetch_all_topics(client, recip_e)}
     for topic in donor_topics:
-        if topic.id == 1 or topic.title in recip_titles:
+        if topic.id == GENERAL_TOPIC_ID or topic.title in recip_titles:
             continue
         print(f"    Creating topic '{topic.title}'...")
         await safe_call(client,
@@ -261,12 +282,10 @@ async def step_create_pairs(client):
 
     missing = []
     for donor in donors:
-        expected = to_citadel(donor.title)
-        dtype = entity_type(donor.entity)
-        if dtype == "other":
+        if entity_type(donor.entity) == "other":
             continue
-        rec = find_recipient(expected, recipients)
-        if rec and entity_type(rec.entity) == dtype:
+        expected, rec, ok, note = _pair_status(donor, recipients)
+        if ok:
             print(f"OK:      '{donor.title}'  →  '{expected}'")
             # the recipient may be missing some topics (a previous run aborted)
             if getattr(donor.entity, "forum", False):
@@ -277,8 +296,6 @@ async def step_create_pairs(client):
                 else:
                     print("    ⚠ recipient is not a forum — topics not synced")
         else:
-            found = entity_type(rec.entity) if rec else None
-            note = f" (found as {found}, not {dtype})" if found else " (not found)"
             print(f"MISSING: '{donor.title}'  →  '{expected}'{note}")
             missing.append(donor)
 
@@ -375,7 +392,7 @@ async def step_configure(client):
         r_by_title = {t.title: t for t in r_topics.values()}
 
         for d_topic in d_topics.values():
-            r_topic = r_topics.get(1) if d_topic.id == 1 else r_by_title.get(d_topic.title)
+            r_topic = _match_topic(d_topic, r_topics.get(1), r_by_title)
             if not r_topic:
                 print(f"  Topic '{d_topic.title}': not found at recipient")
                 continue
@@ -395,7 +412,7 @@ async def step_configure(client):
                     print(f"  Topic '{d_topic.title}': emoji updated")
 
             # General topic visibility and title
-            if d_topic.id == 1:
+            if d_topic.id == GENERAL_TOPIC_ID:
                 if d_topic.title != r_topic.title:
                     await safe_call(client,
                         lambda re=r_entity, t=d_topic.title: client(
@@ -427,15 +444,11 @@ async def step_verify(client):
     # Verify pairs
     print("--- Pairs ---\n")
     for donor in donors:
-        expected = to_citadel(donor.title)
-        dtype = entity_type(donor.entity)
         kind = classify_donor(donor.title)
-        rec = find_recipient(expected, recipients)
-        if rec and entity_type(rec.entity) == dtype:
+        expected, _rec, ok, note = _pair_status(donor, recipients)
+        if ok:
             print(f"OK      [{kind}]: '{donor.title}'  →  '{expected}'")
         else:
-            found = entity_type(rec.entity) if rec else None
-            note = f" (found as {found}, not {dtype})" if found else " (not found)"
             print(f"MISSING [{kind}]: '{donor.title}'  →  '{expected}'{note}")
 
     report_unmatched(dialogs)
@@ -445,7 +458,7 @@ async def step_verify(client):
     known_ids: set[int] = set()
     for d in load_all_directions():
         for to in d["to"]:
-            known_ids.add(int(str(to).split("#")[0]))
+            known_ids.add(_parse_chat_topic(to)[0])
 
     groups: dict[str, list] = defaultdict(list)
     for dlg in dialogs:
@@ -477,8 +490,7 @@ async def step_verify(client):
         print("No dupes found.")
 
     if extras:
-        answer = input(f"\nMark {len(extras)} extra one(s) as [DUPLICATE]? [y/N]: ").strip().lower()
-        if answer == "y":
+        if confirm(f"Mark {len(extras)} extra one(s) as [DUPLICATE]?"):
             for dlg in extras:
                 new_name = f"[DUPLICATE] {dlg.title}"
                 print(f'  "{dlg.title}" → "{new_name}"...')
@@ -496,8 +508,7 @@ async def step_verify(client):
     for dlg in marked:
         print(f"  {full_id(dlg.entity)}  '{dlg.title}'")
 
-    answer = input("\nDelete them? This is irreversible! [y/N]: ").strip().lower()
-    if answer != "y":
+    if not confirm("Delete them? This is irreversible!"):
         return
 
     deleted = 0
@@ -674,13 +685,10 @@ async def step_build_config(client):
             r_topics = await fetch_all_topics(client, r_e)
 
             r_by_title = {t.title: t for t in r_topics}
-            r_general  = next((t for t in r_topics if t.id == 1), None)
+            r_general  = next((t for t in r_topics if t.id == GENERAL_TOPIC_ID), None)
 
             for d_topic in d_topics:
-                if d_topic.id == 1:
-                    r_topic = r_general
-                else:
-                    r_topic = r_by_title.get(d_topic.title)
+                r_topic = _match_topic(d_topic, r_general, r_by_title)
 
                 if not r_topic:
                     print(f"  Topic '{d_topic.title}' not found at '{rec.title}', skipping")
@@ -740,20 +748,20 @@ async def step_final_verify(client):
             }
         return topic_cache[chat_id]
 
-    channel_dirs = [d for d in directions if "#" not in str(d["from"][0])]
-    topic_dirs   = [d for d in directions if "#" in  str(d["from"][0])]
+    channel_dirs = [d for d in directions if _parse_chat_topic(d["from"][0])[1] is None]
+    topic_dirs   = [d for d in directions if _parse_chat_topic(d["from"][0])[1] is not None]
     ok = 0
     fixes = []
 
     print("--- Channels ---\n")
     for direction in channel_dirs:
-        from_id = int(str(direction["from"][0]))
+        from_id = _parse_chat_topic(direction["from"][0])[0]
         from_e  = await get_entity(from_id)
         if classify_donor(from_e.title or "") == "unknown":
             continue  # a direction from another batch — not our concern
         expected = to_citadel(from_e.title)
         for to_raw in direction["to"]:
-            to_id = int(str(to_raw))
+            to_id = _parse_chat_topic(to_raw)[0]
             to_e  = await get_entity(to_id)
             if to_e.title == expected:
                 print(f"OK: '{from_e.title}' → '{to_e.title}'")
@@ -767,8 +775,7 @@ async def step_final_verify(client):
 
     print("\n--- Topics ---\n")
     for direction in topic_dirs:
-        fv = str(direction["from"][0])
-        from_id, from_tid = int(fv.split("#")[0]), int(fv.split("#")[1])
+        from_id, from_tid = _parse_chat_topic(direction["from"][0])
 
         from_e = await get_entity(from_id)
         if classify_donor(from_e.title or "") == "unknown":
@@ -777,8 +784,7 @@ async def step_final_verify(client):
         f_topic = from_topics.get(from_tid)
 
         for to_raw in direction["to"]:
-            tv = str(to_raw)
-            to_id, to_tid = int(tv.split("#")[0]), int(tv.split("#")[1])
+            to_id, to_tid = _parse_chat_topic(to_raw)
             to_topics = await get_topics(to_id)
             t_topic = to_topics.get(to_tid)
 
@@ -788,18 +794,12 @@ async def step_final_verify(client):
                 fixes.append(None)
                 continue
 
-            if from_tid == 1 and to_tid == 1:
-                if f_topic.title == t_topic.title:
-                    print(f"OK (General): '{f_topic.title}'")
-                    ok += 1
-                else:
-                    print(f"ERROR (General): '{f_topic.title}' != '{t_topic.title}'")
-                    fixes.append(("topic", entity_cache[to_id], to_tid, f_topic.title))
-            elif f_topic.title == t_topic.title:
-                print(f"OK: '{f_topic.title}'")
+            tag = " (General)" if from_tid == GENERAL_TOPIC_ID and to_tid == GENERAL_TOPIC_ID else ""
+            if f_topic.title == t_topic.title:
+                print(f"OK{tag}: '{f_topic.title}'")
                 ok += 1
             else:
-                print(f"ERROR: '{f_topic.title}' != '{t_topic.title}'")
+                print(f"ERROR{tag}: '{f_topic.title}' != '{t_topic.title}'")
                 fixes.append(("topic", entity_cache[to_id], to_tid, f_topic.title))
 
     real_fixes = [x for x in fixes if x is not None]
