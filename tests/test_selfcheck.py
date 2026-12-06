@@ -53,20 +53,20 @@ def test_timers_are_the_panels():
 
 def test_env_keys(dotenv):
     assert _statuses(selfcheck.check_env()) == [FAIL, FAIL]
-    dotenv.update(PANEL_BOT_TOKEN="1:x", PANEL_ADMIN_IDS="12, 34")
+    dotenv.update(BOT_TOKEN="1:x", BOT_ADMINS="12, 34")
     assert selfcheck.check_env() == []
 
 
 def test_a_bad_admin_id_is_reported(dotenv):
     """The panel refuses to start on it — the check must not call it fine."""
-    dotenv.update(PANEL_BOT_TOKEN="1:x", PANEL_ADMIN_IDS="12, 3x4")
+    dotenv.update(BOT_TOKEN="1:x", BOT_ADMINS="12, 3x4")
     [check] = selfcheck.check_env()
     assert check.status == FAIL and "'3x4'" in check.hint
 
 
 def test_bot_token(dotenv, monkeypatch):
     assert selfcheck.check_bot() == []  # no token: check_env says it
-    dotenv["PANEL_BOT_TOKEN"] = "1:secret"
+    dotenv["BOT_TOKEN"] = "1:secret"
     answers = iter([(200, json.dumps({"result": {"username": "panel_bot"}}).encode()), (401, b"")])
     monkeypatch.setattr(selfcheck, "_get", lambda url: next(answers))
     assert selfcheck.check_bot() == [Check(OK, "Бот панели @panel_bot", "отвечает")]

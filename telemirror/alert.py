@@ -1,5 +1,5 @@
 """Send a one-off notice through the control panel bot to its admins
-(``PANEL_BOT_TOKEN`` → ``PANEL_ADMIN_IDS``, ``telemirror.notify``) — signed
+(``BOT_TOKEN`` → ``BOT_ADMINS``, ``telemirror.notify``) — signed
 with the failed unit's project and carrying the panel's 📊 Статус и журнал button.
 
 The bot, not an account: with several projects there's no single session to
@@ -83,7 +83,7 @@ def send_alert(text: str, unit: str = "") -> Optional[bool]:
     try:
         notifier = notifier_of(unit)
         if notifier is None:
-            logger.info("PANEL_BOT_TOKEN / PANEL_ADMIN_IDS not set — nobody to alert")
+            logger.info("BOT_TOKEN / BOT_ADMINS not set — nobody to alert")
             return None
         return notifier.send_sync(_stamp(text))
     except Exception as e:  # noqa: BLE001

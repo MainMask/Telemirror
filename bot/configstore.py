@@ -87,7 +87,7 @@ async def validate(project: Project, text: str) -> Optional[str]:
     env = {
         k: v
         for k, v in os.environ.items()
-        if k not in ("PANEL_BOT_TOKEN", "PYTHONPATH", "TELEMIRROR_PROJECT")
+        if k not in ("BOT_TOKEN", "PYTHONPATH", "TELEMIRROR_PROJECT")
     }
     env["PYTHONPATH"] = str(REPO_DIR)
     with tempfile.TemporaryDirectory(prefix="telemirror-panel-") as tmp:

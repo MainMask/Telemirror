@@ -107,7 +107,7 @@ cat <<'EOF'
 
 Done. Units are installed; no mirror was started. Next, by hand:
 
-  # the Telegram control panel (needs PANEL_BOT_TOKEN + PANEL_ADMIN_IDS in .env):
+  # the Telegram control panel (needs BOT_TOKEN + BOT_ADMINS in .env):
   systemctl enable --now telemirror-panel.service
   journalctl -u telemirror-panel.service -f
 

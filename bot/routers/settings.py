@@ -52,7 +52,7 @@ async def settings_view(message: Message, edit: bool, nav: NavCB, *, sysd: Syste
     ]
     more = ("Кто может пользоваться панелью (ID в Telegram): "
             + ", ".join(f"<code>{i}</code>" for i in sorted(settings.ADMIN_IDS))
-            + ". Список меняется в настройках сервера (PANEL_ADMIN_IDS в .env), не здесь.")
+            + ". Список меняется в настройках сервера (BOT_ADMINS в .env), не здесь.")
     titles: dict = {}
     hidden: tuple = ()
     if sysd.available:

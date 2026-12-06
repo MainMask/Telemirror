@@ -18,7 +18,7 @@ def _tree(root):
     (root / "sessions" / "7999.jsession.lock").write_text("")
     (root / ".configs").mkdir()
     (root / ".configs" / "mirror.config.yml").write_text("directions: []\n")
-    (root / ".env").write_text("PANEL_BOT_TOKEN=secret\n")
+    (root / ".env").write_text("BOT_TOKEN=secret\n")
 
 
 def test_the_archive_holds_the_dump_and_the_folders_not_env_nor_locks(tmp_path):

@@ -11,7 +11,7 @@ from telemirror import alert, notify, projects
 
 @pytest.fixture(autouse=True)
 def _env(monkeypatch):
-    """A developer's real .env may hold PANEL_BOT_TOKEN — never let a test
+    """A developer's real .env may hold BOT_TOKEN — never let a test
     reach the real Bot API through it."""
     env: dict = {}
     monkeypatch.setattr(notify, "_env", lambda key, default=None: env.get(key, default))
@@ -19,7 +19,7 @@ def _env(monkeypatch):
 
 
 def _bot(env, admins="111, 222"):
-    env.update(PANEL_BOT_TOKEN="123:abc", PANEL_ADMIN_IDS=admins)
+    env.update(BOT_TOKEN="123:abc", BOT_ADMINS=admins)
 
 
 def test_failed_state_message_has_unit_and_journal(monkeypatch):
@@ -38,7 +38,7 @@ def test_a_failed_task_is_not_said_to_have_given_up_restarting(monkeypatch):
 
 def test_without_the_bot_there_is_nobody_to_alert(monkeypatch):
     def _no_network(*a, **k):
-        raise AssertionError("must not send without PANEL_BOT_TOKEN")
+        raise AssertionError("must not send without BOT_TOKEN")
 
     monkeypatch.setattr(notify.urllib.request, "urlopen", _no_network)
     # Deliberately unconfigured is not a failure — must be distinguishable

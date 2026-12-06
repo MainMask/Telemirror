@@ -104,18 +104,18 @@ def _load_config(project: Project) -> str:
 
 def check_env() -> List[Check]:
     out = []
-    if not _env("PANEL_BOT_TOKEN", default=""):
-        out.append(Check(FAIL, "PANEL_BOT_TOKEN", "не задан в .env: панели и уведомлений не будет"))
+    if not _env("BOT_TOKEN", default=""):
+        out.append(Check(FAIL, "BOT_TOKEN", "не задан в .env: панели и уведомлений не будет"))
     try:
-        if not parse_admins(_env("PANEL_ADMIN_IDS", default=""), strict=True):
-            out.append(Check(FAIL, "PANEL_ADMIN_IDS", "не задан в .env: уведомления некому отправлять"))
+        if not parse_admins(_env("BOT_ADMINS", default=""), strict=True):
+            out.append(Check(FAIL, "BOT_ADMINS", "не задан в .env: уведомления некому отправлять"))
     except ValueError as e:
-        out.append(Check(FAIL, "PANEL_ADMIN_IDS", f"{e}: панель не запустится"))
+        out.append(Check(FAIL, "BOT_ADMINS", f"{e}: панель не запустится"))
     return out
 
 
 def check_bot() -> List[Check]:
-    token = _env("PANEL_BOT_TOKEN", default="")
+    token = _env("BOT_TOKEN", default="")
     if not token:
         return []  # check_env has said it
     try:
@@ -123,7 +123,7 @@ def check_bot() -> List[Check]:
     except OSError as e:  # the URL (the token) isn't in the message: only its type
         return [Check(FAIL, "Бот панели", f"нет связи с api.telegram.org ({type(e).__name__})")]
     if code != 200:
-        return [Check(FAIL, "Бот панели", f"Telegram не принял PANEL_BOT_TOKEN (HTTP {code})")]
+        return [Check(FAIL, "Бот панели", f"Telegram не принял BOT_TOKEN (HTTP {code})")]
     return [Check(OK, f"Бот панели @{json.loads(body)['result']['username']}", "отвечает")]
 
 

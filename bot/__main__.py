@@ -3,7 +3,7 @@
 
     python -m bot
 
-Optional: without PANEL_BOT_TOKEN it logs that and exits 0 — the mirror itself
+Optional: without BOT_TOKEN it logs that and exits 0 — the mirror itself
 never depends on it (separate process / systemd unit).
 """
 
@@ -23,10 +23,10 @@ from telemirror.misc.log_setup import setup_stdout_logger
 
 async def _run(logger: logging.Logger) -> int:
     if not settings.BOT_TOKEN:
-        logger.info("PANEL_BOT_TOKEN is not set — the control panel is disabled")
+        logger.info("BOT_TOKEN is not set — the control panel is disabled")
         return 0
     if not settings.ADMIN_IDS:
-        logger.error("PANEL_ADMIN_IDS is empty — refusing to start a panel nobody may use")
+        logger.error("BOT_ADMINS is empty — refusing to start a panel nobody may use")
         return 1
     bot = Bot(
         token=settings.BOT_TOKEN,

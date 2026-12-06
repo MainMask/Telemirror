@@ -17,8 +17,8 @@ from telemirror.notify import parse_admins
 # The admins' clock: dates they type (⏪ 📅 С даты…) and every time the panel shows.
 TIMEZONE = ZoneInfo("Europe/Moscow")
 
-BOT_TOKEN: str = _env("PANEL_BOT_TOKEN", default="")
-ADMIN_IDS: frozenset[int] = frozenset(parse_admins(_env("PANEL_ADMIN_IDS", default=""), strict=True))
+BOT_TOKEN: str = _env("BOT_TOKEN", default="")
+ADMIN_IDS: frozenset[int] = frozenset(parse_admins(_env("BOT_ADMINS", default=""), strict=True))
 LOG_LEVEL: str = _env("LOG_LEVEL", default="INFO").upper()
 
 # ── systemd (deploy/systemd) ─────────────────────────────────────────────────

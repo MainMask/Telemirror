@@ -1,5 +1,5 @@
-"""Notices to the control panel's admins through its bot (``PANEL_BOT_TOKEN`` →
-``PANEL_ADMIN_IDS``): whatever a mirror, a replay or a one-off alert has to say
+"""Notices to the control panel's admins through its bot (``BOT_TOKEN`` →
+``BOT_ADMINS``): whatever a mirror, a replay or a one-off alert has to say
 about itself (its warnings and errors, a private message to its account, a
 post a replay had to skip) goes there — there's no tech channel.
 
@@ -30,7 +30,7 @@ FAILED_SCREEN = "❗ Не скопировано"  # bot.registry.SCREENS["fail"
 
 
 def parse_admins(raw: str, strict: bool = False) -> list:
-    """``PANEL_ADMIN_IDS``: comma/semicolon-separated ids. A bad item is
+    """``BOT_ADMINS``: comma/semicolon-separated ids. A bad item is
     skipped, or with ``strict`` raises ValueError (the panel refuses to start)."""
     out = []
     for item in raw.replace(";", ",").split(","):
@@ -42,7 +42,7 @@ def parse_admins(raw: str, strict: bool = False) -> list:
         except ValueError:
             if strict:
                 raise ValueError(
-                    f"PANEL_ADMIN_IDS: expected comma-separated Telegram user ids, got {item!r}"
+                    f"BOT_ADMINS: expected comma-separated Telegram user ids, got {item!r}"
                 ) from None
     return out
 
@@ -107,8 +107,8 @@ class BotNotifier:
     @classmethod
     def from_env(cls, project_key: Optional[str] = None, kind: str = "live") -> Optional["BotNotifier"]:
         """From ``.env``; None when the panel's bot isn't set up (nobody to tell)."""
-        token = _env("PANEL_BOT_TOKEN", default="")
-        admins = parse_admins(_env("PANEL_ADMIN_IDS", default=""))
+        token = _env("BOT_TOKEN", default="")
+        admins = parse_admins(_env("BOT_ADMINS", default=""))
         if not token or not admins:
             return None
         if not project_key:

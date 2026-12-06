@@ -15,7 +15,7 @@ Telegram channel mirror on the client API (Telethon).
    The file holds the session and the app credentials, so `API_ID` / `API_HASH` / `SESSION_STRING` / `API_*` aren't needed. The 2FA password isn't stored.
    ❗ Don't use your own account.
 2. **Database.** PostgreSQL, or `USE_MEMORY_DB=true` for tests only (see [the note below](#in-memory-database)).
-3. **`.env`.** Start from [.env-example](.env-example) (full list of variables).
+3. **`.env`.** Start from [.env.example](.env.example) (full list of variables).
 4. **Mirror config.** A project's own (named in `projects/<key>/project.yml`, edited by the panel), or `.configs/mirror.config.yml` for a run without a project. Example: [mirror.config.yml-example](.configs/mirror.config.yml-example).
 5. **Channels.** The account must have joined every source and target. Channel IDs: [@messageinformationsbot](https://t.me/messageinformationsbot).
 
@@ -168,8 +168,8 @@ The panel is a separate Bot API bot (aiogram 3, Russian UI) that manages project
 
 | Variable | Description |
 |---|---|
-| `PANEL_BOT_TOKEN` | From @BotFather. Unset — no panel and no notifications. |
-| `PANEL_ADMIN_IDS` | Comma-separated Telegram user IDs allowed to use it. Required with a token. |
+| `BOT_TOKEN` | From @BotFather. Unset — no panel and no notifications. |
+| `BOT_ADMINS` | Comma-separated Telegram user IDs allowed to use it. Required with a token. |
 
 <details>
 <summary>Menu</summary>

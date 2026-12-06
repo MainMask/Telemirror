@@ -13,7 +13,7 @@ from tests.conftest import run
 
 @pytest.fixture(autouse=True)
 def _env(monkeypatch):
-    """A developer's real .env may hold PANEL_BOT_TOKEN — tests set their own."""
+    """A developer's real .env may hold BOT_TOKEN — tests set their own."""
     env: dict = {}
     monkeypatch.setattr(notify, "_env", lambda key, default=None: env.get(key, default))
     return env
@@ -39,9 +39,9 @@ def test_admins_take_what_int_takes():
 
 def test_no_bot_no_notifier(_env):
     assert BotNotifier.from_env("live") is None
-    _env["PANEL_BOT_TOKEN"] = "1:x"
+    _env["BOT_TOKEN"] = "1:x"
     assert BotNotifier.from_env("live") is None  # nobody to tell
-    _env["PANEL_ADMIN_IDS"] = "111"
+    _env["BOT_ADMINS"] = "111"
     assert BotNotifier.from_env("live") is not None
 
 
@@ -57,7 +57,7 @@ def test_a_projects_notice_is_signed_with_it(tmp_path, monkeypatch, _env):
     monkeypatch.setattr(projects, "PROJECTS_DIR", tmp_path)
     monkeypatch.setattr(projects, "REPO_DIR", tmp_path)
     project = projects.create_project("Зеркало", "🪞", "sessions/a.jsession")
-    _env.update(PANEL_BOT_TOKEN="1:x", PANEL_ADMIN_IDS="111")
+    _env.update(BOT_TOKEN="1:x", BOT_ADMINS="111")
     assert BotNotifier.from_env(project.key).text("упало") == "🪞 Зеркало: упало"
     assert BotNotifier.from_env("gone").text("упало") == "gone: упало"
 

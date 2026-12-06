@@ -107,7 +107,7 @@ def main() -> None:
     setup_stdout_logger("telemirror", "INFO")
     notifier = BotNotifier.from_env()
     if notifier is None:
-        logger.error("PANEL_BOT_TOKEN / PANEL_ADMIN_IDS not set: nobody to send the backup to")
+        logger.error("BOT_TOKEN / BOT_ADMINS not set: nobody to send the backup to")
         sys.exit(1)
     sys.exit(0 if asyncio.run(run(notifier, str(REPO_DIR), date.today())) else 1)
 

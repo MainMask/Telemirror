@@ -49,7 +49,7 @@ back).
 - `ffmpeg` in `PATH` (`apt install ffmpeg`) — for the video watermark.
 - PostgreSQL running locally (`postgresql.service`), with the `telemirror`
   database and role created and matching `.env` (all projects share it).
-- `.env` at the repo root: `DB_*`, `PANEL_BOT_TOKEN`, `PANEL_ADMIN_IDS` (alerts
+- `.env` at the repo root: `DB_*`, `BOT_TOKEN`, `BOT_ADMINS` (alerts
   and the panel go through the bot).
 - If networking comes up through systemd-networkd — enable
   `systemctl enable systemd-networkd-wait-online.service`, otherwise
@@ -65,7 +65,7 @@ sudo deploy/bootstrap.sh          # the telemirror user, units, polkit — the r
 sudo -u telemirror env UV_PYTHON_INSTALL_DIR=/usr/local/lib/uv-python \
     uv venv --seed --python 3.13 .venv
 sudo -u telemirror bash -c 'source .venv/bin/activate && bash install.sh'
-sudo -u telemirror cp .env-example .env && sudo chmod 600 .env   # then fill it in
+sudo -u telemirror cp .env.example .env && sudo chmod 600 .env   # then fill it in
 systemctl enable --now telemirror-panel.service
 ```
 
@@ -166,7 +166,7 @@ systemctl kill -s STOP telemirror@<key>.service
 ## Control panel
 
 ```bash
-# .env: PANEL_BOT_TOKEN=… and PANEL_ADMIN_IDS=<your Telegram user id>
+# .env: BOT_TOKEN=… and BOT_ADMINS=<your Telegram user id>
 systemctl enable --now telemirror-panel.service
 journalctl -u telemirror-panel.service -f
 ```

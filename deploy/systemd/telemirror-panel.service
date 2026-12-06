@@ -10,7 +10,7 @@ Wants=network-online.target
 StartLimitIntervalSec=600
 StartLimitBurst=5
 # Gave up after the burst above: alert (telemirror.alert — through this bot's
-# token to its admins, so a broken PANEL_BOT_TOKEN / PANEL_ADMIN_IDS shows only
+# token to its admins, so a broken BOT_TOKEN / BOT_ADMINS shows only
 # in the journal) — otherwise a dead panel goes unnoticed until someone opens it.
 OnFailure=telemirror-alert@%n.service
 
@@ -21,7 +21,7 @@ Group=telemirror
 # journalctl -u of our own units (the cards' journal, the alert's tail)
 SupplementaryGroups=systemd-journal
 WorkingDirectory=/opt/telemirror
-# Without PANEL_BOT_TOKEN in .env this exits 0 (panel disabled) and stays down.
+# Without BOT_TOKEN in .env this exits 0 (panel disabled) and stays down.
 ExecStart=/opt/telemirror/.venv/bin/python -u -m bot
 Restart=on-failure
 RestartSec=10

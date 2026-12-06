@@ -88,7 +88,7 @@ def send_reports(projects: List[Project], today: Optional[date] = None) -> Optio
             continue
         notifier = BotNotifier.from_env(project.key, "live")
         if notifier is None:
-            logger.warning("the panel's bot isn't set up (PANEL_BOT_TOKEN, PANEL_ADMIN_IDS): nobody to report to")
+            logger.warning("the panel's bot isn't set up (BOT_TOKEN, BOT_ADMINS): nobody to report to")
             return False
         markup = failed_buttons(project.key) if failed.load(project.key) else None
         sent = notifier.send_sync(report_text(project.key, today), markup)
