@@ -1,6 +1,6 @@
 [Unit]
-Description=telemirror — start the mirrors and timers turned on in the panel (on boot)
-Documentation=https://github.com/MainMask/telemirror
+Description=Telemirror — start the mirrors and timers turned on in the panel (on boot)
+Documentation=https://github.com/MainMask/Telemirror
 After=network-online.target postgresql.service
 Wants=network-online.target
 

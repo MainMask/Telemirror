@@ -1,22 +1,43 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "telemirror"
+version = "1.0.0"
+description = "Telegram channel mirror on the client API (Telethon) with a Telegram control panel"
+requires-python = ">=3.13"
+# one list: requirements.txt (install.sh installs from it)
+dynamic = ["dependencies"]
+
+[tool.setuptools.dynamic]
+dependencies = { file = ["requirements.txt"] }
+
+[tool.setuptools.packages.find]
+include = ["bot*", "telemirror*"]
+exclude = ["tests*"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
 
 [tool.ruff]
 target-version = "py313"
+line-length = 120
 
 [tool.ruff.lint]
-# Bug-adjacent rules only; stylistic families (UP/SIM/typing) are left out on
-# purpose to keep the diff surgical.
-select = ["F", "E9", "B", "PIE", "C4", "FLY", "LOG"]
+# Bug-adjacent rules and the line length; stylistic families (UP/SIM/typing) are
+# left out on purpose to keep diffs surgical.
+select = ["F", "E9", "E501", "B", "PIE", "C4", "FLY", "LOG"]
 
 [tool.ruff.lint.per-file-ignores]
 # vendored Telethon fork — kept close to upstream
-"telemirror/_patch/*" = ["B", "PIE", "C4"]
+"telemirror/_patch/*" = ["B", "PIE", "C4", "E501"]
 
 [tool.mypy]
 python_version = "3.13"
 ignore_missing_imports = true
+explicit_package_bases = true
 
 [[tool.mypy.overrides]]
 # vendored Telethon fork — kept close to upstream

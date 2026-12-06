@@ -1,5 +1,5 @@
 [Unit]
-Description=telemirror — alert that %i entered failed state
+Description=Telemirror — alert that %i entered failed state
 # Don't chain into another OnFailure cascade if the alert itself fails.
 
 [Service]

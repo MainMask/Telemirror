@@ -1,6 +1,6 @@
 [Unit]
-Description=telemirror — live mirror of project %i
-Documentation=https://github.com/MainMask/telemirror
+Description=Telemirror — live mirror of project %i
+Documentation=https://github.com/MainMask/Telemirror
 After=network-online.target postgresql.service
 Wants=network-online.target
 # The project's history replay and maintenance tasks use its session — they

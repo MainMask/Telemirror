@@ -62,7 +62,8 @@ async def projects_view(message: Message, edit: bool, nav: NavCB, *, sysd: Syste
         items.append(button(label, NavCB(s="card", p=p.key, pg=page)))
     about = "Проект — это одно зеркало: из каких каналов в какие копировать посты и от имени какого аккаунта."
     # the first time it is said, later folded
-    body = f"Проектов: <b>{len(found)}</b>." if found else f"Проектов пока нет. {about} Создайте первый: {title('new')}."
+    body = (f"Проектов: <b>{len(found)}</b>." if found
+            else f"Проектов пока нет. {about} Создайте первый: {title('new')}.")
     own = paged_rows(items, page, settings.PAGE_SIZE, lambda pg: NavCB(s="prj", pg=pg))
     await show(message, edit, "prj", body=body, more=about if found else "", note=note, own=own, pg=page)
 

@@ -127,7 +127,8 @@ def test_journal_tail_tells_inaccessible_from_empty(monkeypatch):
     def fake(returncode, stdout, stderr=""):
         return lambda *a, **k: subprocess.CompletedProcess(a, returncode, stdout, stderr)
 
-    monkeypatch.setattr(alert.subprocess, "run", fake(1, "", "No journal files were opened due to insufficient permissions."))
+    monkeypatch.setattr(alert.subprocess, "run",
+                        fake(1, "", "No journal files were opened due to insufficient permissions."))
     assert alert.journal_tail("telemirror@live.service").startswith("(журнал недоступен: No journal files")
     monkeypatch.setattr(alert.subprocess, "run", fake(0, ""))
     assert alert.journal_tail("telemirror@live.service") == "(журнал пуст)"

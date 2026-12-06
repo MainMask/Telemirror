@@ -145,7 +145,10 @@ def test_unit_files(tmp_path, monkeypatch):
 def test_timers_and_panel(monkeypatch):
     states = {"telemirror-health.timer": "active", "telemirror-panel.service": "failed"}
     monkeypatch.setattr(selfcheck, "_show", lambda unit, *p: {"ActiveState": states.get(unit, "inactive")})
-    assert _statuses(selfcheck.check_timers()) == [OK, OFF, OFF]  # off is the admin's choice, not ❌
+    # off is the admin's choice, not ❌ — but the backup's, always on, is
+    assert _statuses(selfcheck.check_timers()) == [OK, OFF, OFF, FAIL]
+    states["telemirror-backup.timer"] = "active"
+    assert _statuses(selfcheck.check_timers())[-1] == OK
     (check,) = selfcheck.check_panel()
     assert check.status == FAIL and "failed" in check.hint
 

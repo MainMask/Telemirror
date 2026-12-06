@@ -1,4 +1,4 @@
-# deploy/ — running telemirror on a VPS under systemd
+# deploy/ — running Telemirror on a VPS under systemd
 
 The wiring for keeping each project's mirror running 24/7, its history
 replays and maintenance runs. Built for bare-metal Ubuntu with systemd — the
@@ -26,6 +26,7 @@ back).
 | `systemd/telemirror-health.{timer,service}` | every 10 min: alerts if a mirror is flapping or stuck non-active |
 | `systemd/telemirror-restart.{timer,service}` | a clean restart of the running mirrors once a day (04:00) |
 | `systemd/telemirror-report.{timer,service}` | Mondays 10:00: each project's weekly report to the panel's admins (`python -m telemirror.report`) |
+| `systemd/telemirror-backup.{timer,service}` | Sundays 05:00: the backup (database, sessions, projects) to the panel's admins (`python -m telemirror.backup`) |
 | `systemd/telemirror-panel.service` | the Telegram control panel bot (`python -m bot`) |
 | `systemd/journald.conf.d/telemirror.conf` | `SystemMaxUse=500M` — the journal won't fill up `/var` |
 | `polkit/50-telemirror.rules` | lets the `telemirror` user start/stop/restart our units — nothing else |
@@ -58,7 +59,7 @@ back).
 ## Installation
 
 ```bash
-git clone https://github.com/MainMask/telemirror.git /opt/telemirror
+git clone https://github.com/MainMask/Telemirror.git /opt/telemirror
 cd /opt/telemirror
 sudo deploy/bootstrap.sh          # the telemirror user, units, polkit — the repo is now its own
 sudo -u telemirror env UV_PYTHON_INSTALL_DIR=/usr/local/lib/uv-python \
@@ -227,6 +228,33 @@ journalctl -u telemirror-panel.service -f
 - Check on first deploy: `systemctl show telemirror@<key>.service --timestamp=unix -p
   ActiveEnterTimestamp` prints `@<unix>` (the card's "unapplied changes" hint
   relies on it; systemd ≥ 251).
+
+## Backups
+
+Every Sunday at 05:00 (`telemirror-backup.timer`, always on — not one of the
+panel's switches) every admin of the panel gets a ZIP through its bot: the
+database (`database.sql`, a `pg_dump`), `sessions/`, `projects/` and
+`.configs/`. Not in it: `.env` (the bot's token is not sent through the bot)
+and the sessions' locks. Nothing stays on the server's disk; past Telegram's
+50 MB the archive is not sent and the admins are told so. **The archive holds
+every account's key — keep it somewhere safe.**
+
+```bash
+systemctl start telemirror-backup.service    # one now
+journalctl -u telemirror-backup.service
+```
+
+Restore (put `.env` back first if the server is new):
+
+```bash
+systemctl stop 'telemirror@*.service' 'telemirror-past@*.service' telemirror-panel.service
+cd /opt/telemirror
+sudo -u telemirror unzip -o /path/to/telemirror_backup_YYYY-MM-DD.zip -x database.sql
+sudo -u postgres psql -c 'DROP DATABASE IF EXISTS telemirror' -c 'CREATE DATABASE telemirror OWNER telemirror'
+unzip -p /path/to/telemirror_backup_YYYY-MM-DD.zip database.sql \
+    | sudo -u postgres psql -d telemirror -v ON_ERROR_STOP=1 -c 'SET ROLE telemirror' -f -
+systemctl start telemirror-panel.service telemirror-autostart.service
+```
 
 ## Memory and monitoring
 

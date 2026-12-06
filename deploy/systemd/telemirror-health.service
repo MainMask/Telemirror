@@ -1,5 +1,5 @@
 [Unit]
-Description=telemirror — check the live mirror for flapping/hangs
+Description=Telemirror — check the live mirror for flapping/hangs
 
 [Service]
 Type=oneshot

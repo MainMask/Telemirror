@@ -1,0 +1,19 @@
+[Unit]
+Description=Telemirror — send the weekly backup (database, sessions, projects) to the panel's admins
+After=network-online.target postgresql.service
+Wants=network-online.target
+OnFailure=telemirror-alert@%n.service
+
+[Service]
+Type=oneshot
+User=telemirror
+Group=telemirror
+WorkingDirectory=/opt/telemirror
+ExecStart=/opt/telemirror/.venv/bin/python -m telemirror.backup
+# pg_dump + an upload of up to 50 MB to each admin in turn
+TimeoutStartSec=1800
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+Nice=10

@@ -2,6 +2,8 @@
 
 Telegram channel mirror on the client API (Telethon).
 
+![Python](https://img.shields.io/badge/python-3.13%2B-blue)
+
 - Live copying of posts, edits and deletes
 - Channels, chats and forum topics: one-to-one, many-to-one, many-to-many
 - Filters: word replacement, formatting, skipping by keyword, watermark removal and more
@@ -82,9 +84,7 @@ directions:
 
 ## Run
 
-### Linux VPS (supported)
-
-systemd units for the mirrors, history replay, maintenance, the panel, alerts and timers: [deploy/README.md](deploy/README.md) (`deploy/bootstrap.sh` installs them). Check the installation with `python -m telemirror.selfcheck` (or ⚙️ Настройки → 🧾 Диагностика сервера in the panel).
+On a Linux VPS under systemd (the supported way): see [Deployment](#deployment-systemd).
 
 ### Locally (macOS)
 
@@ -194,3 +194,16 @@ The panel is a separate Bot API bot (aiogram 3, Russian UI) that manages project
 - **Config writes** keep comments, make a `*.bak`, refuse if the file changed by hand meanwhile, and are validated in a subprocess first — an invalid config is never written. Unapplied changes go live at the daily 04:00 restart.
 - **Project vs direction settings.** Edits, deletes, mode, fallback link and history are set for the whole project; a direction's own value written in the file is shown (✳️) but not edited. Adding a filter to a direction copies the project's filters into its own list first; deleting its last own filter returns it to the project's.
 - Only in the file (💾 Файл настроек → 📤 Загрузить): `MappedNameForwardFormat` and filter arguments of unsupported types.
+
+## Backups
+
+Weekly on Sundays at 05:00 every admin of the panel receives a ZIP with the database (`database.sql`), `sessions/`,
+`projects/` and `.configs/` (not included: `.env`). The archive holds session keys — store it securely.
+
+Restore: [deploy/README.md → Backups](deploy/README.md#backups).
+
+## Deployment (systemd)
+
+systemd units for the mirrors, history replay, maintenance, the panel, alerts, backups and timers, the installer and the
+update steps: [deploy/README.md](deploy/README.md) (`deploy/bootstrap.sh` installs them). Check the installation with
+`python -m telemirror.selfcheck` (or ⚙️ Настройки → 🧾 Диагностика сервера in the panel).

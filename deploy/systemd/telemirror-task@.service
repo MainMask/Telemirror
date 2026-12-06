@@ -1,6 +1,6 @@
 [Unit]
-Description=telemirror — maintenance task of project %i (started by the control panel)
-Documentation=https://github.com/MainMask/telemirror
+Description=Telemirror — maintenance task of project %i (started by the control panel)
+Documentation=https://github.com/MainMask/Telemirror
 After=network-online.target postgresql.service
 Wants=network-online.target
 # Uses the project's session — starting a task stops its live mirror; the

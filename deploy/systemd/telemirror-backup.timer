@@ -1,0 +1,11 @@
+[Unit]
+Description=Telemirror — weekly backup to the panel's admins (Sundays, 05:00)
+
+[Timer]
+# after the 04:00 restart of the mirrors
+OnCalendar=Sun *-*-* 05:00:00
+# the server was off on Sunday morning: sent when it's back
+Persistent=true
+
+[Install]
+WantedBy=timers.target

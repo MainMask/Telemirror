@@ -60,7 +60,8 @@ def import_account(source: Path) -> str:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(prog="python -m telemirror.login", description="Save a Telegram account as sessions/<phone>.jsession")
+    parser = argparse.ArgumentParser(prog="python -m telemirror.login",
+                                     description="Save a Telegram account as sessions/<phone>.jsession")
     parser.add_argument("--import", dest="source", type=Path, metavar="PATH",
                         help="tdata folder or ZIP, .session (+ .json), or a ZIP of those")
     args = parser.parse_args()

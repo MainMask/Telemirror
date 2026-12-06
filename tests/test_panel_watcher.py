@@ -15,7 +15,8 @@ from tests.conftest import run
 
 def _st(active, result="success", restarts=0, invocation="abc"):
     text = SHOW.format(active=active, sub="x", result=result)
-    text = text.replace("NRestarts=0", f"NRestarts={restarts}").replace("InvocationID=abc", f"InvocationID={invocation}")
+    text = text.replace("NRestarts=0", f"NRestarts={restarts}")
+    text = text.replace("InvocationID=abc", f"InvocationID={invocation}")
     return parse_show(text)
 
 

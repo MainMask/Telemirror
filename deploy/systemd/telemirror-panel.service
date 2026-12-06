@@ -1,6 +1,6 @@
 [Unit]
-Description=telemirror — Telegram control panel bot (aiogram)
-Documentation=https://github.com/MainMask/telemirror
+Description=Telemirror — Telegram control panel bot (aiogram)
+Documentation=https://github.com/MainMask/Telemirror
 After=network-online.target
 Wants=network-online.target
 # Deliberately NO Conflicts=/PartOf= with the mirrors (telemirror@*): the panel must

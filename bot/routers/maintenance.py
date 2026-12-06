@@ -158,7 +158,8 @@ def access_text(project: Project) -> str:
         title_ = r.get("title")
         return (f"<b>{esc(title_)}</b>" if title_ else f"<code>{esc(r.get('id'))}</code>") + f" ({roles})"
 
-    lines += [f"❌ {name(r)} — {REASONS.get(r.get('reason'), esc(r.get('reason')))}" for r in bad[:settings.ACCESS_REPORT_ROWS]]
+    lines += [f"❌ {name(r)} — {REASONS.get(r.get('reason'), esc(r.get('reason')))}"
+              for r in bad[:settings.ACCESS_REPORT_ROWS]]
     if len(bad) > settings.ACCESS_REPORT_ROWS:
         lines.append(f"… и ещё {len(bad) - settings.ACCESS_REPORT_ROWS} — в {title('ca_log')}")
     lines += [f"ℹ️ {name(r)} — в источнике запрещено сохранение: фото и видео скопируются только с фильтром "
@@ -168,7 +169,8 @@ def access_text(project: Project) -> str:
 
 
 # sync_pins flags: registry button → flag (settings.SYNC_PINS_FLAGS, the same order)
-SP_FLAG_OF = dict(zip(("sp_additive", "sp_allow_clear", "sp_broadcast", "sp_thorough"), settings.SYNC_PINS_FLAGS, strict=True))
+SP_FLAG_OF = dict(zip(("sp_additive", "sp_allow_clear", "sp_broadcast", "sp_thorough"), settings.SYNC_PINS_FLAGS,
+                      strict=True))
 
 
 def _screen(project: Project, task: str) -> NavCB:
@@ -354,7 +356,8 @@ async def _run(callback: CallbackQuery, project: Project, task: str, dry: bool, 
     runtime.launches[(project.key, task)] = Launch(tuple(args), dry, time.time(), config_sha(project))
     logger.info("panel: started %s %s %s", project.task_unit, task, args)
     await _reopen(message_of(callback), project, task, deps,
-                  f"▶️ {'Проверка запущена' if dry else 'Выполнение запущено'}. Что происходит — {title(task + '_log')}.")
+                  f"▶️ {'Проверка запущена' if dry else 'Выполнение запущено'}. "
+                  f"Что происходит — {title(task + '_log')}.")
 
 
 @on_action(router, *(f"{t}_stop" for t in TASKS))

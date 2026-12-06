@@ -64,7 +64,8 @@ def own_settings(d: Any, data: Any) -> list:
     delays = [settings.REPLAY_DELAY_DEFAULT if v is None else v for v in configedit.replay_delays(data)]
     if isinstance(pm, dict) and pm.get("send_delay") is not None and len(set(delays)) > 1:  # as ⏪ tells
         out.append(f"пауза при копировании истории {esc(pm['send_delay'])} с")
-    if isinstance(pm, dict) and pm.get("drip") is not None and len({configedit.pace_key(v) for v in configedit.replay_paces(data)}) > 1:
+    paces = {configedit.pace_key(v) for v in configedit.replay_paces(data)}
+    if isinstance(pm, dict) and pm.get("drip") is not None and len(paces) > 1:
         out.append(f"история порциями: {texts.pace_text(pm['drip'])}")
     return out
 
