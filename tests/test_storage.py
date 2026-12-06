@@ -150,18 +150,15 @@ def test_a_failed_start_closes_the_pool(monkeypatch):
 
 
 class _SchemaCursor:
-    """Records the migration's statements; `columns`/`indexes`: what the
-    database already has."""
+    """Records the schema setup's statements; `indexes`: what the database already has."""
 
-    def __init__(self, columns, indexes):
-        self.columns, self.indexes, self.sql = columns, indexes, []
+    def __init__(self, indexes):
+        self.indexes, self.sql = indexes, []
         self._rows = []
 
     async def execute(self, query, params=None):
         self.sql.append(" ".join(query.split()))
-        if "information_schema.columns" in query:
-            self._rows = [(c,) for c in self.columns]
-        elif "to_regclass" in query:
+        if "to_regclass" in query:
             self._rows = [(params[0] if params[0] in self.indexes else None,)]
 
     async def fetchall(self):
@@ -171,10 +168,10 @@ class _SchemaCursor:
         return self._rows[0]
 
 
-def _migrate(monkeypatch, columns, indexes):
+def _migrate(monkeypatch, indexes):
     from contextlib import asynccontextmanager
 
-    cursor = _SchemaCursor(columns, indexes)
+    cursor = _SchemaCursor(indexes)
 
     @asynccontextmanager
     async def pg_cursor(self):
@@ -185,25 +182,20 @@ def _migrate(monkeypatch, columns, indexes):
     return cursor.sql
 
 
-_COLUMNS = ("mirror_topic_id", "source_topic_id", "source_media_id")
 _INDEXES = ("binding_id_original_idx", "binding_id_channel_pair_idx",
             "post_fingerprint_lookup_idx", "post_fingerprint_created_idx")
 
 
-def test_migration_on_an_up_to_date_schema_alters_nothing(monkeypatch):
-    """ALTER TABLE / CREATE INDEX lock the table even with IF NOT EXISTS: a
-    start against an up-to-date schema runs neither."""
-    sql = _migrate(monkeypatch, _COLUMNS, _INDEXES)
+def test_an_up_to_date_schema_creates_no_index(monkeypatch):
+    """CREATE INDEX locks the table even with IF NOT EXISTS: a start against an
+    up-to-date schema runs none."""
+    sql = _migrate(monkeypatch, _INDEXES)
     assert sql[0].startswith("SELECT pg_advisory_xact_lock(")
-    assert not [s for s in sql if s.startswith(("ALTER", "CREATE INDEX"))]
+    assert not [s for s in sql if s.startswith("CREATE INDEX")]
 
 
-def test_migration_adds_only_what_is_missing(monkeypatch):
-    sql = _migrate(monkeypatch, ("source_topic_id",), ("post_fingerprint_created_idx",))
-    assert [s for s in sql if s.startswith("ALTER")] == [
-        "ALTER TABLE binding_id ADD COLUMN mirror_topic_id bigint",
-        "ALTER TABLE binding_id ADD COLUMN source_media_id bigint",
-    ]
+def test_only_missing_indexes_are_created(monkeypatch):
+    sql = _migrate(monkeypatch, ("post_fingerprint_created_idx",))
     assert [s.split()[5] for s in sql if s.startswith("CREATE INDEX")] == list(_INDEXES[:3])
 
 

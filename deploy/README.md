@@ -69,8 +69,8 @@ sudo -u telemirror cp .env-example .env && sudo chmod 600 .env   # then fill it 
 systemctl enable --now telemirror-panel.service
 ```
 
-Anything that writes into the repo by hand — `telemirror.login`, `git pull`,
-`projects migrate` — runs as `sudo -u telemirror …`: a file root creates there
+Anything that writes into the repo by hand — `telemirror.login`, `git pull` —
+runs as `sudo -u telemirror …`: a file root creates there
 (a session is `chmod 600`) is one the services can't read.
 
 The script: creates the `telemirror` user and gives it the repo, grows swap,
@@ -102,47 +102,6 @@ sudo -u telemirror .venv/bin/python -m telemirror.selfcheck
 Units, the polkit rule and the cron file are copies: after any of them changes
 in the repo, re-run `sudo deploy/bootstrap.sh` (the selfcheck says when a unit
 differs from the repo's).
-
-## Moving from `/root/telemirror` (running as root)
-
-Before the `telemirror` user the repo lived in `/root/telemirror` and every unit
-ran as root. Once:
-
-```bash
-systemctl stop 'telemirror@*.service' 'telemirror-past@*.service' telemirror-panel.service
-mv /root/telemirror /opt/telemirror
-cd /opt/telemirror && git pull
-rm -rf .venv                     # a venv records its own path: make it anew (Installation)
-sudo deploy/bootstrap.sh         # what was `systemctl enable`d moves to projects/autostart.list
-# the venv as in Installation, then:
-systemctl enable --now telemirror-panel.service
-systemctl start telemirror-autostart.service   # the mirrors that were on
-```
-
-A `session:` / `config:` in a `project.yml` given as an absolute `/root/...`
-path has to be changed by hand (relative ones — the panel's — move with the repo).
-
-## Migrating from the pre-project units
-
-Before projects there was one mirror (`telemirror.service` on
-`.configs/mirror.config.yml`) and a course replay
-(`telemirror-past-courses.service` on `.configs/citadel_courses.config.yml`),
-both on the `.env` session. Once, after `git pull`:
-
-```bash
-cd /opt/telemirror
-systemctl disable --now telemirror.service telemirror-panel.service
-systemctl stop telemirror-past-courses.service telemirror-past-live.service 2>/dev/null || true
-sudo -u telemirror .venv/bin/python -m telemirror.projects migrate   # projects/live + projects/crs, the .env session
-sudo deploy/bootstrap.sh                          # new units, the old ones removed
-systemctl enable --now telemirror-panel.service   # then ▶️ Запустить on 🪞 live in the bot
-journalctl -u telemirror@live.service -f
-```
-
-`migrate` keeps the configs where they are and takes the session from `.env`
-(`SESSION_FILE`, or `SESSION_STRING` + `API_*` written to
-`sessions/live.jsession`); `live` gets `PORT` (8000), `crs` the next one. It
-does nothing for a project that already exists.
 
 ## A project's mirror
 
@@ -276,6 +235,7 @@ Don't leave the VS Code Remote Server running in production — it uses
 
 ```bash
 cd /opt/telemirror && sudo -u telemirror git pull
+sudo -u telemirror bash -c 'source .venv/bin/activate && bash install.sh'   # only if requirements.txt changed
 sudo deploy/bootstrap.sh           # only if deploy/ changed: units, polkit, cron are copies
 systemctl restart 'telemirror@*.service' telemirror-panel.service
 ```

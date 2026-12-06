@@ -51,36 +51,18 @@ echo "== 2/7 swap =="
 
 echo
 echo "== 3/7 systemd units =="
-# Turned on the old way (systemctl enable): move them to the panel's boot list.
-install -d -o "$APP_USER" -g "$APP_USER" "$REPO_DIR/projects"
-migrated=()
-for link in /etc/systemd/system/*.wants/telemirror@*.service /etc/systemd/system/*.wants/telemirror-*.timer; do
-    [ -L "$link" ] || continue
-    unit="$(basename "$link")"
-    migrated+=("$unit")
-    systemctl disable "$unit" >/dev/null 2>&1 || rm -f "$link"
-    echo "  $unit: from systemctl enable to $AUTOSTART"
-done
-if [ ! -e "$AUTOSTART" ] && [ ${#migrated[@]} -eq 0 ]; then
-    migrated=("${TIMERS[@]}")  # first install: the timers on, as before
-fi
-if [ ${#migrated[@]} -gt 0 ]; then
-    { [ -e "$AUTOSTART" ] && cat "$AUTOSTART"; printf '%s\n' "${migrated[@]}"; } | sort -u > "$AUTOSTART.new"
+# First install: the timers on (from then on the panel turns them on and off)
+if [ ! -e "$AUTOSTART" ]; then
+    install -d -o "$APP_USER" -g "$APP_USER" "$REPO_DIR/projects"
+    printf '%s\n' "${TIMERS[@]}" > "$AUTOSTART.new"
     install -m 644 -o "$APP_USER" -g "$APP_USER" "$AUTOSTART.new" "$AUTOSTART"
     rm -f "$AUTOSTART.new"
+    echo "  $AUTOSTART: the timers on"
 fi
 for unit in "${UNITS[@]}"; do
-    rm -f "/etc/systemd/system/$unit"  # an old symlink into the repo
+    rm -f "/etc/systemd/system/$unit"  # a fresh copy, whatever was there
     install -m 644 -o root -g root "$REPO_DIR/deploy/systemd/$unit" "/etc/systemd/system/$unit"
     echo "  /etc/systemd/system/$unit"
-done
-# Units no longer in the repo (pre-project ones): drop what's left of them.
-for unit in telemirror.service telemirror-past-courses.service telemirror-past-live.service; do
-    link="/etc/systemd/system/$unit"
-    if [ -L "$link" ] && [ ! -e "$link" ]; then
-        rm -f "$link"
-        echo "  removed the dangling $link"
-    fi
 done
 
 echo
@@ -130,7 +112,6 @@ Done. Units are installed; no mirror was started. Next, by hand:
   journalctl -u telemirror-panel.service -f
 
   # then in the bot: 📁 Проекты → ➕ Новый проект → … → ▶️ Запустить
-  # (coming from telemirror.service: python -m telemirror.projects migrate — deploy/README.md)
 
   # then check the whole installation (or ⚙️ Настройки → 🧾 Диагностика сервера):
   sudo -u telemirror .venv/bin/python -m telemirror.selfcheck

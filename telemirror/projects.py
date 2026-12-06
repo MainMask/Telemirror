@@ -7,8 +7,6 @@ set of systemd units (``telemirror@<key>``, ``telemirror-past@<key>``,
 
 Projects may share a session file; they then run in turn (one process per
 session — see ``telemirror.misc.session_lock``).
-
-    python -m telemirror.projects migrate   # one-time: projects for the old units
 """
 
 import json
@@ -16,11 +14,9 @@ import logging
 import os
 import re
 import shutil
-import sys
 import time
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Dict, List, Optional
 
 import yaml
@@ -256,7 +252,7 @@ def update_project(key: str, **fields) -> Project:
 def delete_project(key: str) -> Path:
     """Move ``projects/<key>/`` (its project.yml and its own config) to
     ``projects/.deleted/<key>-<time>/`` — a mistaken deletion stays undoable by
-    moving it back. A config kept elsewhere (the migrated ``.configs/*.yml``)
+    moving it back. A config kept elsewhere (a ``config:`` outside the project's folder)
     and the session file stay where they are. Returns the archive."""
     archive = PROJECTS_DIR / ".deleted" / f"{key}-{time.strftime('%Y%m%d-%H%M%S')}"
     archive.parent.mkdir(parents=True, exist_ok=True)
@@ -271,47 +267,3 @@ def sharing_session(project: Project) -> List[Project]:
         p for p in list_projects()
         if p.key != project.key and p.session_path.resolve() == mine
     ]
-
-
-def migrate() -> List[str]:
-    """Create ``live`` and ``crs`` for the pre-project units (telemirror.service,
-    telemirror-past-courses.service) from ``.env``. Idempotent."""
-    from decouple import AutoConfig
-
-    from telemirror.misc.jsession import save_jsession
-
-    env = AutoConfig(search_path=str(REPO_DIR))
-    done = []
-    session = env("SESSION_FILE", default=None)
-    if not session:
-        session = "sessions/live.jsession"
-        if not (REPO_DIR / session).exists():
-            app = {
-                "api_id": int(env("API_ID")),
-                "api_hash": env("API_HASH"),
-                "device_name": env("API_DEVICE_MODEL", default=None),
-                "app_version": env("API_APP_VERSION", default=None),
-                "sdk": env("API_SYSTEM_VERSION", default=None),
-            }
-            me = SimpleNamespace(first_name=None, last_name=None, id=None, phone=None, username=None)
-            save_jsession(str(REPO_DIR / session), env("SESSION_STRING"), me, app)
-            done.append(f"{session} written from SESSION_STRING")
-    seeds = (
-        ("live", "Основной", "🪞", ".configs/mirror.config.yml", int(env("PORT", default=FIRST_PORT))),
-        ("crs", "Курсы", "🎓", ".configs/citadel_courses.config.yml", None),
-    )
-    for key, name, icon, config, port in seeds:
-        if _file(key).exists() or not (REPO_DIR / config).exists():
-            continue
-        if port is None:
-            port = _next_port(list_projects())
-        _save(Project(key, name, icon, session, config, port))
-        done.append(f"project {key}: {config}, session {session}, port {port}")
-    return done
-
-
-if __name__ == "__main__":
-    if sys.argv[1:] != ["migrate"]:
-        sys.exit("usage: python -m telemirror.projects migrate")
-    for line in migrate() or ["nothing to do — projects already exist"]:
-        print(line)

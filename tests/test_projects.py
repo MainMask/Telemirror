@@ -108,39 +108,6 @@ def test_load_reports_missing_and_broken_files(pdir):
         projects.load_project("bad")
 
 
-def test_migrate_creates_live_and_courses_once(pdir, monkeypatch):
-    (pdir / ".configs").mkdir()
-    (pdir / ".configs" / "mirror.config.yml").write_text("directions: []\n")
-    (pdir / ".configs" / "citadel_courses.config.yml").write_text("directions: []\n")
-    (pdir / ".env").write_text("SESSION_FILE=sessions/7999.jsession\nPORT=8000\n")
-    monkeypatch.delenv("SESSION_FILE", raising=False)
-    monkeypatch.delenv("PORT", raising=False)
-
-    assert len(projects.migrate()) == 2
-    live, crs = projects.load_project("live"), projects.load_project("crs")
-    assert (live.config, live.session, live.port) == (
-        ".configs/mirror.config.yml", "sessions/7999.jsession", 8000,
-    )
-    assert (crs.config, crs.session, crs.port) == (
-        ".configs/citadel_courses.config.yml", "sessions/7999.jsession", 8001,
-    )
-    assert projects.migrate() == []
-
-
-def test_migrate_turns_a_session_string_into_a_jsession(pdir, monkeypatch):
-    (pdir / ".configs").mkdir()
-    (pdir / ".configs" / "mirror.config.yml").write_text("directions: []\n")
-    (pdir / ".env").write_text("API_ID=12345\nAPI_HASH=hash\nSESSION_STRING=1AAAA\n")
-    for key in ("SESSION_FILE", "API_ID", "API_HASH", "SESSION_STRING", "PORT"):
-        monkeypatch.delenv(key, raising=False)
-
-    projects.migrate()
-    data = json.loads((pdir / "sessions" / "live.jsession").read_text())
-    assert data["auth_key"] == "1AAAA"
-    assert data["application"]["api_id"] == 12345
-    assert projects.load_project("live").session == "sessions/live.jsession"
-
-
 def test_config_runs_as_a_project(tmp_path):
     """telemirror.config with TELEMIRROR_PROJECT: session, mirror config and port all
     come from the project — not from SESSION_FILE / .configs / PORT."""

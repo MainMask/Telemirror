@@ -690,9 +690,9 @@ class PostgresDatabase(Database):
 
         Run by every process at its start, in one transaction: an advisory lock
         keeps two starting at once (a fresh database) from racing on the same
-        CREATE TABLE. A column or an index is added only when it's missing —
-        ALTER TABLE / CREATE INDEX lock the table even with IF NOT EXISTS, and
-        the running mirrors would wait on each start's migration."""
+        CREATE TABLE. An index is created only when it's missing — CREATE INDEX
+        locks the table even with IF NOT EXISTS, and the running mirrors would
+        wait on each start."""
         async with self.__pg_cursor() as cursor:
             await cursor.execute("SELECT pg_advisory_xact_lock(%s)", (self.SCHEMA_LOCK_KEY,))
             await cursor.execute(
@@ -740,15 +740,6 @@ class PostgresDatabase(Database):
                 );
                 """
             )
-            # binding_id created before these columns existed
-            await cursor.execute(
-                "SELECT column_name FROM information_schema.columns "
-                "WHERE table_schema = current_schema() AND table_name = 'binding_id'"
-            )
-            columns = {row[0] for row in await cursor.fetchall()}
-            for column in ("mirror_topic_id", "source_topic_id", "source_media_id"):
-                if column not in columns:
-                    await cursor.execute(f"ALTER TABLE binding_id ADD COLUMN {column} bigint")
             for name, on in (
                 ("binding_id_original_idx", "binding_id (original_channel, original_id)"),
                 ("binding_id_channel_pair_idx", "binding_id (original_channel, mirror_channel)"),
