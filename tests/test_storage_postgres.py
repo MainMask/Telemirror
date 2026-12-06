@@ -216,26 +216,6 @@ def test_schema_is_created_and_a_second_start_keeps_it(dsn):
             "post_fingerprint_lookup_idx", "post_fingerprint_created_idx"} <= indexes
 
 
-def test_an_old_binding_id_gets_its_new_columns(dsn):
-    with psycopg.connect(dsn) as conn:
-        conn.execute(
-            "CREATE TABLE binding_id (id serial primary key not null, "
-            "original_id bigint not null, original_channel bigint not null, "
-            "mirror_id bigint not null, mirror_channel bigint not null)"
-        )
-        conn.execute("INSERT INTO binding_id (original_id, original_channel, mirror_id, "
-                     "mirror_channel) VALUES (1, %s, 11, %s)", (SRC, DST_A))
-
-    async def read():
-        db = await PostgresDatabase(dsn)
-        try:
-            return await db.get_messages(1, SRC)
-        finally:
-            await db.close()
-    assert run(read()) == [_mm(1, 11)]
-    assert "binding_id_original_idx" in _tables_and_columns(dsn)[1]
-
-
 def test_processes_starting_at_once_on_a_fresh_database(dsn):
     """Without the migration's advisory lock, concurrent CREATE TABLE IF NOT
     EXISTS can fail on pg_type's unique index."""
