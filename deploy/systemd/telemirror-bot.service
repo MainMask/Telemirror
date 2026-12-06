@@ -25,8 +25,8 @@ WorkingDirectory=/opt/telemirror
 ExecStart=/opt/telemirror/.venv/bin/python -u -m bot
 Restart=on-failure
 RestartSec=10
-# /run/telemirror-panel: the TASK_MODULE/TASK_ARGS env files read by telemirror-task@.service.
-RuntimeDirectory=telemirror-panel
+# /run/telemirror-bot: the TASK_MODULE/TASK_ARGS env files read by telemirror-task@.service.
+RuntimeDirectory=telemirror-bot
 RuntimeDirectoryMode=0700
 
 # The bot itself is small; the headroom is for config validation, which imports

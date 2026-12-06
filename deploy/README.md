@@ -27,7 +27,7 @@ back).
 | `systemd/telemirror-restart.{timer,service}` | a clean restart of the running mirrors once a day (04:00) |
 | `systemd/telemirror-report.{timer,service}` | Mondays 10:00: each project's weekly report to the panel's admins (`python -m telemirror.report`) |
 | `systemd/telemirror-backup.{timer,service}` | Sundays 05:00: the backup (database, sessions, projects) to the panel's admins (`python -m telemirror.backup`) |
-| `systemd/telemirror-panel.service` | the Telegram control panel bot (`python -m bot`) |
+| `systemd/telemirror-bot.service` | the Telegram control panel bot (`python -m bot`) |
 | `systemd/journald.conf.d/telemirror.conf` | `SystemMaxUse=500M` — the journal won't fill up `/var` |
 | `polkit/50-telemirror.rules` | lets the `telemirror` user start/stop/restart our units — nothing else |
 | `cron.d/telemirror-tmp` | hourly cleanup of orphaned `/tmp/telemirror-tmp-*` files |
@@ -66,7 +66,7 @@ sudo -u telemirror env UV_PYTHON_INSTALL_DIR=/usr/local/lib/uv-python \
     uv venv --seed --python 3.13 .venv
 sudo -u telemirror bash -c 'source .venv/bin/activate && bash install.sh'
 sudo -u telemirror cp .env.example .env && sudo chmod 600 .env   # then fill it in
-systemctl enable --now telemirror-panel.service
+systemctl enable --now telemirror-bot.service
 ```
 
 Anything that writes into the repo by hand — `telemirror.login`, `git pull` —
@@ -90,7 +90,7 @@ list; `telemirror-autostart.service` (root, no repo code — a `grep` that lets
 only our unit names through) starts the listed ones on boot. By hand:
 `systemctl start telemirror@<key>.service` and add the unit to the list.
 
-Then check the whole installation (also ⚙️ Настройки → 🧾 Диагностика сервера
+Then check the whole installation (also ⚙️ Настройки → 🩻 Диагностика сервера
 in the bot): `.env`, the bot's token, the database and its tables, the unit
 links, the timers, the panel, every project's session, config and mirror.
 Read-only; exit code 1 when something is ❌.
@@ -145,7 +145,7 @@ systemctl kill -s STOP telemirror@<key>.service
 - `telemirror-past@<key>.service` replays the history of the project's
   directions that have `past_mode:`; `telemirror-task@<key>.service` runs
   `check_access` / `restrict_saving` / `sync_pins` / `anonymize_groups` / `clear_channels` with the arguments the panel writes to
-  `/run/telemirror-panel/<key>.env` right before the start (a manual
+  `/run/telemirror-bot/<key>.env` right before the start (a manual
   `systemctl start` without that file fails on purpose).
 - Both use the project's session: `Conflicts=telemirror@%i.service` stops its
   mirror. The panel (⏪ Старые посты / 🛠 Инструменты) also stops whatever else
@@ -167,8 +167,8 @@ systemctl kill -s STOP telemirror@<key>.service
 
 ```bash
 # .env: BOT_TOKEN=… and BOT_ADMINS=<your Telegram user id>
-systemctl enable --now telemirror-panel.service
-journalctl -u telemirror-panel.service -f
+systemctl enable --now telemirror-bot.service
+journalctl -u telemirror-bot.service -f
 ```
 
 - A separate unit with **no** `Conflicts=` on the mirrors: it stays up while
@@ -206,13 +206,13 @@ journalctl -u telemirror-backup.service
 Restore (put `.env` back first if the server is new):
 
 ```bash
-systemctl stop 'telemirror@*.service' 'telemirror-past@*.service' telemirror-panel.service
+systemctl stop 'telemirror@*.service' 'telemirror-past@*.service' telemirror-bot.service
 cd /opt/telemirror
 sudo -u telemirror unzip -o /path/to/telemirror_backup_YYYY-MM-DD.zip -x database.sql
 sudo -u postgres psql -c 'DROP DATABASE IF EXISTS telemirror' -c 'CREATE DATABASE telemirror OWNER telemirror'
 unzip -p /path/to/telemirror_backup_YYYY-MM-DD.zip database.sql \
     | sudo -u postgres psql -d telemirror -v ON_ERROR_STOP=1 -c 'SET ROLE telemirror' -f -
-systemctl start telemirror-panel.service telemirror-autostart.service
+systemctl start telemirror-bot.service telemirror-autostart.service
 ```
 
 ## Memory and monitoring
@@ -237,7 +237,7 @@ Don't leave the VS Code Remote Server running in production — it uses
 cd /opt/telemirror && sudo -u telemirror git pull
 sudo -u telemirror bash -c 'source .venv/bin/activate && bash install.sh'   # only if requirements.txt changed
 sudo deploy/bootstrap.sh           # only if deploy/ changed: units, polkit, cron are copies
-systemctl restart 'telemirror@*.service' telemirror-panel.service
+systemctl restart 'telemirror@*.service' telemirror-bot.service
 ```
 
 The selfcheck says when `bootstrap.sh` is due (⚠️ Юниты systemd: отличаются …,

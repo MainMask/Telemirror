@@ -18,7 +18,7 @@ assert _GREP is not None, "telemirror-autostart.service: no grep -sxE filter"
 AUTOSTART_RE = re.compile("^(?:" + _GREP[1].replace("\\\\", "\\") + ")$")
 KEYS = [projects.make_key(name, set())
         for name in ("Зеркало", "My Project 2", "a" * 50, "!!!", "Цитадель-курсы")]
-FOREIGN = ["ssh.service", "cron.service", "telemirror-panel.service", "telemirror-autostart.service",
+FOREIGN = ["ssh.service", "cron.service", "telemirror-bot.service", "telemirror-autostart.service",
            "telemirror@../ssh.service", "telemirror@Live.service", "telemirror@live.service.d",
            "x-telemirror@a.service"]
 

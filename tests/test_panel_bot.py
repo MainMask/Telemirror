@@ -1272,7 +1272,7 @@ def test_selfcheck_screen(env, monkeypatch):
         selfcheck.Check(selfcheck.FAIL, "🪞 Зеркало: настройки", "bad <mode>"),
     ])
     env.type("⚙️ Настройки")
-    env.press("🧾 Диагностика сервера")
+    env.press("🩻 Диагностика сервера")
     assert texts.SELFCHECK_WAIT in [str(r.text) for r in env.sent()]  # while it runs
     text = env.last_text()
     assert "✅ 1 · ⚠️ 0 · ❌ 1" in text and "❌ 🪞 Зеркало: настройки — bad &lt;mode&gt;" in text

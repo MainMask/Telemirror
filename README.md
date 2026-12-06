@@ -164,7 +164,7 @@ Run as `TELEMIRROR_PROJECT=<key> python -m telemirror.tasks.<task>` or from the 
 
 A **project** is an independent mirror: `projects/<key>/project.yml` names its session, mirror config, icon and health port. Each has systemd units `telemirror@<key>` (mirror), `telemirror-past@<key>` (replay) and `telemirror-task@<key>` (tasks). Projects on one session run in turn.
 
-The panel is a separate Bot API bot (aiogram 3, Russian UI) that manages projects from Telegram instead of SSH: `python -m bot` / `telemirror-panel.service`. It drives `systemctl` / `journalctl`, so it needs the [`deploy/`](deploy/README.md) setup.
+The panel is a separate Bot API bot (aiogram 3, Russian UI) that manages projects from Telegram instead of SSH: `python -m bot` / `telemirror-bot.service`. It drives `systemctl` / `journalctl`, so it needs the [`deploy/`](deploy/README.md) setup.
 
 | Variable | Description |
 |---|---|
@@ -206,4 +206,4 @@ Restore: [deploy/README.md → Backups](deploy/README.md#backups).
 
 systemd units for the mirrors, history replay, maintenance, the panel, alerts, backups and timers, the installer and the
 update steps: [deploy/README.md](deploy/README.md) (`deploy/bootstrap.sh` installs them). Check the installation with
-`python -m telemirror.selfcheck` (or ⚙️ Настройки → 🧾 Диагностика сервера in the panel).
+`python -m telemirror.selfcheck` (or ⚙️ Настройки → 🩻 Диагностика сервера in the panel).

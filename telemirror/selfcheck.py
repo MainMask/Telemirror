@@ -12,7 +12,7 @@ must report); a project's config is loaded in a subprocess instead.
 
     python -m telemirror.selfcheck      # exit 1 when something is ❌
 
-The panel shows the same list (⚙️ Настройки → 🧾 Диагностика сервера).
+The panel shows the same list (⚙️ Настройки → 🩻 Диагностика сервера).
 """
 
 import filecmp
@@ -45,11 +45,11 @@ UNITS = (
     "telemirror-alert@.service", "telemirror-autostart.service", "telemirror-restart.service",
     "telemirror-restart.timer",
     "telemirror-health.service", "telemirror-health.timer", "telemirror-report.service",
-    "telemirror-report.timer", "telemirror-backup.service", "telemirror-backup.timer", "telemirror-panel.service",
+    "telemirror-report.timer", "telemirror-backup.service", "telemirror-backup.timer", "telemirror-bot.service",
 )
 TIMERS = ("telemirror-health.timer", "telemirror-restart.timer", "telemirror-report.timer")
 BACKUP_TIMER = "telemirror-backup.timer"  # always on: not one of the panel's switches
-PANEL_UNIT = "telemirror-panel.service"
+BOT_UNIT = "telemirror-bot.service"
 TABLES = ("binding_id", "past_mode_checkpoint", "past_mode_drip", "broadcast_sync", "post_fingerprint")
 SYSTEMD_DIR = Path("/etc/systemd/system")
 TIMEOUT_SEC = 10
@@ -121,10 +121,10 @@ def check_bot() -> List[Check]:
     try:
         code, body = _get(f"https://api.telegram.org/bot{token}/getMe")
     except OSError as e:  # the URL (the token) isn't in the message: only its type
-        return [Check(FAIL, "Бот панели", f"нет связи с api.telegram.org ({type(e).__name__})")]
+        return [Check(FAIL, "Бот", f"нет связи с api.telegram.org ({type(e).__name__})")]
     if code != 200:
-        return [Check(FAIL, "Бот панели", f"Telegram не принял BOT_TOKEN (HTTP {code})")]
-    return [Check(OK, f"Бот панели @{json.loads(body)['result']['username']}", "отвечает")]
+        return [Check(FAIL, "Бот", f"Telegram не принял BOT_TOKEN (HTTP {code})")]
+    return [Check(OK, f"Бот @{json.loads(body)['result']['username']}", "отвечает")]
 
 
 def check_database() -> List[Check]:
@@ -183,11 +183,11 @@ def check_timers() -> List[Check]:
 
 
 def check_panel() -> List[Check]:
-    state = _show(PANEL_UNIT, "ActiveState").get("ActiveState", "")
+    state = _show(BOT_UNIT, "ActiveState").get("ActiveState", "")
     if state == "active":
-        return [Check(OK, PANEL_UNIT, "работает")]
-    return [Check(FAIL, PANEL_UNIT, f"не работает ({state or 'нет данных'}) — "
-                                    f"systemctl enable --now {PANEL_UNIT}")]
+        return [Check(OK, BOT_UNIT, "работает")]
+    return [Check(FAIL, BOT_UNIT, f"не работает ({state or 'нет данных'}) — "
+                                    f"systemctl enable --now {BOT_UNIT}")]
 
 
 def check_broken_projects() -> List[Check]:

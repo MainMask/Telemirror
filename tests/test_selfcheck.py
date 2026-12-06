@@ -1,5 +1,5 @@
 """telemirror.selfcheck: each check on faked systemd / HTTP / Postgres, the
-config load in a real subprocess, and the panel's 🧾 Диагностика сервера."""
+config load in a real subprocess, and the panel's 🩻 Диагностика сервера."""
 
 import json
 import re
@@ -45,7 +45,7 @@ def test_units_are_the_ones_bootstrap_installs():
 
 def test_timers_are_the_panels():
     assert selfcheck.TIMERS == settings.TIMERS
-    assert set(selfcheck.TIMERS) <= set(selfcheck.UNITS) and selfcheck.PANEL_UNIT in selfcheck.UNITS
+    assert set(selfcheck.TIMERS) <= set(selfcheck.UNITS) and selfcheck.BOT_UNIT in selfcheck.UNITS
 
 
 # ── .env and the bot ────────────────────────────────────────────────────────
@@ -69,7 +69,7 @@ def test_bot_token(dotenv, monkeypatch):
     dotenv["BOT_TOKEN"] = "1:secret"
     answers = iter([(200, json.dumps({"result": {"username": "panel_bot"}}).encode()), (401, b"")])
     monkeypatch.setattr(selfcheck, "_get", lambda url: next(answers))
-    assert selfcheck.check_bot() == [Check(OK, "Бот панели @panel_bot", "отвечает")]
+    assert selfcheck.check_bot() == [Check(OK, "Бот @panel_bot", "отвечает")]
     assert "HTTP 401" in selfcheck.check_bot()[0].hint
 
     def refused(url):
@@ -137,13 +137,13 @@ def test_unit_files(tmp_path, monkeypatch):
     for unit in selfcheck.UNITS:
         shutil.copyfile(REPO / "deploy" / "systemd" / unit, tmp_path / unit)
     assert selfcheck.check_units() == [Check(OK, "Юниты systemd", f"все {len(selfcheck.UNITS)} установлены")]
-    (tmp_path / "telemirror-panel.service").write_text("[Unit]\n")  # changed in the repo since bootstrap
+    (tmp_path / "telemirror-bot.service").write_text("[Unit]\n")  # changed in the repo since bootstrap
     (check,) = selfcheck.check_units()
-    assert check.status == WARN and "telemirror-panel.service" in check.hint
+    assert check.status == WARN and "telemirror-bot.service" in check.hint
 
 
 def test_timers_and_panel(monkeypatch):
-    states = {"telemirror-health.timer": "active", "telemirror-panel.service": "failed"}
+    states = {"telemirror-health.timer": "active", "telemirror-bot.service": "failed"}
     monkeypatch.setattr(selfcheck, "_show", lambda unit, *p: {"ActiveState": states.get(unit, "inactive")})
     # off is the admin's choice, not ❌ — but the backup's, always on, is
     assert _statuses(selfcheck.check_timers()) == [OK, OFF, OFF, FAIL]

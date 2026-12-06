@@ -90,7 +90,7 @@ async def validate(project: Project, text: str) -> Optional[str]:
         if k not in ("BOT_TOKEN", "PYTHONPATH", "TELEMIRROR_PROJECT")
     }
     env["PYTHONPATH"] = str(REPO_DIR)
-    with tempfile.TemporaryDirectory(prefix="telemirror-panel-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="telemirror-bot-") as tmp:
         candidate = Path(tmp) / "mirror.config.yml"
         candidate.write_text(text, encoding="utf-8")
         (Path(tmp) / project.key).mkdir()

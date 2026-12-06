@@ -21,7 +21,7 @@ UNITS=(
     telemirror-report.timer
     telemirror-backup.service
     telemirror-backup.timer
-    telemirror-panel.service
+    telemirror-bot.service
 )
 TIMERS=(telemirror-health.timer telemirror-restart.timer telemirror-report.timer)
 AUTOSTART="$REPO_DIR/projects/autostart.list"
@@ -108,12 +108,12 @@ cat <<'EOF'
 Done. Units are installed; no mirror was started. Next, by hand:
 
   # the Telegram control panel (needs BOT_TOKEN + BOT_ADMINS in .env):
-  systemctl enable --now telemirror-panel.service
-  journalctl -u telemirror-panel.service -f
+  systemctl enable --now telemirror-bot.service
+  journalctl -u telemirror-bot.service -f
 
   # then in the bot: 📁 Проекты → ➕ Новый проект → … → ▶️ Запустить
 
-  # then check the whole installation (or ⚙️ Настройки → 🧾 Диагностика сервера):
+  # then check the whole installation (or ⚙️ Настройки → 🩻 Диагностика сервера):
   sudo -u telemirror .venv/bin/python -m telemirror.selfcheck
 
 Details — deploy/README.md

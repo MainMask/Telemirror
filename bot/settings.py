@@ -39,8 +39,8 @@ TASK_MODULES: dict[str, str] = {
 SYNC_PINS_FLAGS = ("--additive", "--allow-clear", "--include-broadcast", "--thorough")
 SYNC_PINS_MAX_PINS = (1, 1000)  # bounds of --max-pins from the panel (the script's default: 100)
 # Read by telemirror-task@.service as EnvironmentFile=; created by systemd via
-# RuntimeDirectory= of telemirror-panel.service.
-TASK_ENV_DIR = Path("/run/telemirror-panel")
+# RuntimeDirectory= of telemirror-bot.service.
+TASK_ENV_DIR = Path("/run/telemirror-bot")
 
 # ── UI limits ────────────────────────────────────────────────────────────────
 PAGE_SIZE = 8  # directions / projects / accounts per page

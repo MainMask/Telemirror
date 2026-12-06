@@ -261,7 +261,7 @@ SAVED = f"✅ Сохранено. Чтобы изменения заработа
 SAVED_STOPPED = "✅ Сохранено. Изменения учтутся при следующем запуске."
 INTERNAL_ERROR = (
     "⚠️ Что-то пошло не так (<code>{error}</code>). Откройте раздел заново; если повторится — "
-    "подробности в журнале панели на сервере: <code>journalctl -u telemirror-panel</code>."
+    "подробности в журнале панели на сервере: <code>journalctl -u telemirror-bot</code>."
 )
 
 CONFIG_ERRORS = {

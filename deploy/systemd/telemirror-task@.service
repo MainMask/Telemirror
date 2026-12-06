@@ -18,7 +18,7 @@ Environment=TELEMIRROR_PROJECT=%i
 # module from its whitelist) and TASK_ARGS (flags from its whitelist only).
 # No "-" prefix on purpose: without that file (a manual `systemctl start`) the
 # unit fails instead of running a script for real with no arguments.
-EnvironmentFile=/run/telemirror-panel/%i.env
+EnvironmentFile=/run/telemirror-bot/%i.env
 # $TASK_ARGS unquoted = split on whitespace into separate argv words.
 ExecStart=/opt/telemirror/.venv/bin/python -u -m telemirror.tasks.${TASK_MODULE} $TASK_ARGS
 # No Restart=: a maintenance run is one-shot; the panel shows its result.

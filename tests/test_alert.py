@@ -101,7 +101,7 @@ def test_a_projects_unit_is_signed_and_has_its_button(tmp_path, monkeypatch, _en
         n = alert.notifier_of(unit)
         assert n.text("x") == "🚀 Демо: x"
         assert n._markup["inline_keyboard"][0][0]["callback_data"] == f"n:unit:{project.key}:{i}:0"
-    assert alert.notifier_of("telemirror-panel.service").text("x") == "x"  # not a project's
+    assert alert.notifier_of("telemirror-bot.service").text("x") == "x"  # not a project's
 
 
 @pytest.mark.parametrize("sent, code", [(False, 1), (True, 0), (None, 0)])
