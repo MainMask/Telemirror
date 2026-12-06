@@ -21,7 +21,7 @@ from telemirror.projects import list_projects
 
 logger = logging.getLogger("telemirror.health")
 
-_STATE = Path("/run/telemirror-health.json")  # tmpfs — resets on boot, like NRestarts
+_STATE = Path("/run/telemirror-health/state.json")  # RuntimeDirectory= of telemirror-health.service
 _FLAP_THRESHOLD = 3  # restarts since last check that count as flapping
 
 

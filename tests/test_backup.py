@@ -31,7 +31,7 @@ def test_the_archive_holds_the_dump_and_the_folders_not_env_nor_locks(tmp_path):
     assert zipfile.ZipFile(io.BytesIO(data)).read("database.sql") == b"-- dump"
 
 
-def test_pg_dump_gets_the_credentials_through_its_environment(monkeypatch):
+def test_pg_dump_gets_the_whole_dsn_and_the_password_through_its_environment(monkeypatch):
     seen = {}
 
     def fake_run(argv, env, **kw):
@@ -39,10 +39,9 @@ def test_pg_dump_gets_the_credentials_through_its_environment(monkeypatch):
         return type("R", (), {"returncode": 0, "stdout": b"SQL", "stderr": b""})()
 
     monkeypatch.setattr(backup.subprocess, "run", fake_run)
-    assert backup.dump("postgres://tm:p%40ss@localhost:5433/telemirror") == b"SQL"
-    assert seen["env"]["PGPASSWORD"] == "p@ss" and seen["env"]["PGUSER"] == "tm"
-    assert seen["env"]["PGHOST"] == "localhost" and seen["env"]["PGPORT"] == "5433"
-    assert seen["env"]["PGDATABASE"] == "telemirror"
+    assert backup.dump("postgres://tm:p%40ss@localhost:5433/telemirror?sslmode=require") == b"SQL"
+    assert seen["env"]["PGPASSWORD"] == "p@ss"
+    assert seen["argv"][-1] == "--dbname=user=tm dbname=telemirror host=localhost port=5433 sslmode=require"
     assert not any("p@ss" in arg or "p%40ss" in arg for arg in seen["argv"])  # never in the process list
 
 

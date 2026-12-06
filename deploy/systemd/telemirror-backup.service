@@ -10,8 +10,9 @@ User=telemirror
 Group=telemirror
 WorkingDirectory=/opt/telemirror
 ExecStart=/opt/telemirror/.venv/bin/python -m telemirror.backup
-# pg_dump + an upload of up to 50 MB to each admin in turn
-TimeoutStartSec=1800
+# No overall limit: each step has its own (pg_dump 300 s, each admin's upload of
+# up to 50 MB 600 s, in turn), and a fixed one would cut off the last admins.
+TimeoutStartSec=infinity
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=full

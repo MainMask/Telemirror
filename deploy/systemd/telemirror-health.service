@@ -5,6 +5,12 @@ Description=Telemirror — check the live mirror for flapping/hangs
 Type=oneshot
 User=telemirror
 Group=telemirror
+# journalctl -u of the mirror (the alert's tail)
+SupplementaryGroups=systemd-journal
+# /run/telemirror-health: the last check's state (tmpfs — resets on boot, like NRestarts);
+# kept between the timer's runs
+RuntimeDirectory=telemirror-health
+RuntimeDirectoryPreserve=yes
 WorkingDirectory=/opt/telemirror
 ExecStart=/opt/telemirror/.venv/bin/python -m telemirror.health
 TimeoutStartSec=90

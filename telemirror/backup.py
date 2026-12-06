@@ -20,7 +20,7 @@ from datetime import date
 from typing import Optional
 
 from decouple import AutoConfig
-from psycopg.conninfo import conninfo_to_dict
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from telemirror.misc.dsn import build_dsn
 from telemirror.misc.log_setup import setup_stdout_logger
@@ -34,8 +34,6 @@ LEFT_OUT = (".lock",)  # a session's lock (telemirror.misc.session_lock): restor
 DUMP_NAME = "database.sql"
 TELEGRAM_UPLOAD_LIMIT = 50 * 1024 * 1024  # the Bot API's sendDocument
 DUMP_TIMEOUT_SEC = 300
-# pg_dump reads these from the environment: the password never shows in the process list
-_PG_ENV = {"host": "PGHOST", "port": "PGPORT", "user": "PGUSER", "password": "PGPASSWORD", "dbname": "PGDATABASE"}
 
 _env = AutoConfig(search_path=str(REPO_DIR))
 
@@ -53,8 +51,13 @@ def database_dsn() -> Optional[str]:
 
 def dump(dsn: str) -> bytes:
     """pg_dump of the database as plain SQL (restored with psql); raises what pg_dump says."""
-    env = {**os.environ, **{_PG_ENV[k]: str(v) for k, v in conninfo_to_dict(dsn).items() if k in _PG_ENV and v}}
-    result = subprocess.run(["pg_dump", "--no-owner", "--no-privileges"], env=env, capture_output=True,
+    # The whole DSN (sslmode and the like too) but the password: that one goes through the
+    # environment, never into the process list.
+    params = conninfo_to_dict(dsn)
+    password = params.pop("password", None)
+    env = {**os.environ, "PGPASSWORD": str(password)} if password else None
+    argv = ["pg_dump", "--no-owner", "--no-privileges", f"--dbname={make_conninfo(**params)}"]
+    result = subprocess.run(argv, env=env, capture_output=True,
                             timeout=DUMP_TIMEOUT_SEC, check=False)
     if result.returncode != 0:
         raise RuntimeError(f"pg_dump: {result.stderr.decode(errors='replace').strip() or result.returncode}")
