@@ -140,9 +140,11 @@ def test_a_replay_brings_its_own_mirror_back(pair):
 def test_a_mirror_replaces_another_mirror_on_its_session(pair):
     a, b = pair
     fake = FakeSystemd({b.live_unit: "active"})
+    projects.set_autostart(b.live_unit, True)
     run(turns.start(Systemd(runner=fake), Runtime(), a, a.live_unit))
-    assert ["systemctl", "--no-block", "disable", "--now", b.live_unit] in fake.calls
-    assert ["systemctl", "--no-block", "enable", "--now", a.live_unit] in fake.calls
+    assert ["systemctl", "--no-block", "stop", b.live_unit] in fake.calls
+    assert ["systemctl", "--no-block", "start", a.live_unit] in fake.calls
+    assert projects.autostart_units() == [a.live_unit]  # B not on the next boot either
     assert turns.load() == []
 
 
@@ -170,10 +172,12 @@ def test_a_mirror_started_over_a_run_turns_off_the_mirrors_paused_for_it(pair):
     a, b = pair
     fake = FakeSystemd({b.live_unit: "active"})
     sysd = Systemd(runner=fake)
+    projects.set_autostart(b.live_unit, True)
     run(turns.start(sysd, Runtime(), a, a.past_unit))
     fake.states = {a.past_unit: "active"}
     run(turns.start(sysd, Runtime(), a, a.live_unit))
-    assert ["systemctl", "--no-block", "disable", "--now", b.live_unit] in fake.calls
+    assert ["systemctl", "--no-block", "stop", b.live_unit] in fake.calls
+    assert b.live_unit not in projects.autostart_units()
     assert turns.load() == []
 
 

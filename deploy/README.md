@@ -16,26 +16,35 @@ back).
 
 | File | Purpose |
 |---|---|
-| `bootstrap.sh` | one-time installer: swap + unit symlinks + journal + cron + `daemon-reload` |
+| `bootstrap.sh` | installer (idempotent): the `telemirror` user + swap + units + polkit rule + journal + cron + `daemon-reload` |
 | `setup-swap.sh` | idempotent resize of `/swapfile` to 2 GB and `vm.swappiness=10` |
 | `systemd/telemirror@.service` | a project's live mirror (`python -m telemirror.live`), 24/7 |
 | `systemd/telemirror-past@.service` | a project's history replay of its `past_mode:` directions (`python -m telemirror.past`) |
 | `systemd/telemirror-task@.service` | a project's maintenance run started by the panel (`python -m telemirror.tasks.<module>`) |
 | `systemd/telemirror-alert@.service` | `OnFailure=`: tells the panel's admins (through its bot) that a unit gave up |
+| `systemd/telemirror-autostart.service` | on boot: starts the mirrors and timers turned on in the panel (`projects/autostart.list`) |
 | `systemd/telemirror-health.{timer,service}` | every 10 min: alerts if a mirror is flapping or stuck non-active |
 | `systemd/telemirror-restart.{timer,service}` | a clean restart of the running mirrors once a day (04:00) |
 | `systemd/telemirror-report.{timer,service}` | Mondays 10:00: each project's weekly report to the panel's admins (`python -m telemirror.report`) |
 | `systemd/telemirror-panel.service` | the Telegram control panel bot (`python -m bot`) |
 | `systemd/journald.conf.d/telemirror.conf` | `SystemMaxUse=500M` — the journal won't fill up `/var` |
+| `polkit/50-telemirror.rules` | lets the `telemirror` user start/stop/restart our units — nothing else |
 | `cron.d/telemirror-tmp` | hourly cleanup of orphaned `/tmp/telemirror-tmp-*` files |
 
 ## Requirements
 
 - Ubuntu + systemd ≥ 254 (`RestartSteps=`/`RestartMaxDelaySec=`).
-- A Python venv at `/root/telemirror/.venv` (`python3.13 -m venv .venv && source
-  .venv/bin/activate`, then `bash install.sh` from the repo root — it refuses to run without that venv active;
+- The repo at `/opt/telemirror` (the units' paths are fixed), owned by the
+  `telemirror` system user — `bootstrap.sh` creates the user and hands it the
+  repo. Everything runs as that user except `telemirror-autostart.service`
+  and `telemirror-restart.service` (they only call `systemctl`).
+- Python 3.13 through [uv](https://docs.astral.sh/uv/), installed where the
+  `telemirror` user can run it:
+  `UV_PYTHON_INSTALL_DIR=/usr/local/lib/uv-python uv python install 3.13`.
+- A venv at `/opt/telemirror/.venv`, made as the `telemirror` user (see
+  Installation); `install.sh` refuses to run without that venv active;
   on Linux it also installs the CPU build of torch — LaMa needs it to remove a
-  source's watermark from photos; without it photos keep the watermark).
+  source's watermark from photos; without it photos keep the watermark.
 - `ffmpeg` in `PATH` (`apt install ffmpeg`) — for the video watermark.
 - PostgreSQL running locally (`postgresql.service`), with the `telemirror`
   database and role created and matching `.env` (all projects share it).
@@ -49,16 +58,36 @@ back).
 ## Installation
 
 ```bash
-cd /root/telemirror
-sudo deploy/bootstrap.sh
+git clone https://github.com/MainMask/telemirror.git /opt/telemirror
+cd /opt/telemirror
+sudo deploy/bootstrap.sh          # the telemirror user, units, polkit — the repo is now its own
+sudo -u telemirror env UV_PYTHON_INSTALL_DIR=/usr/local/lib/uv-python \
+    uv venv --seed --python 3.13 .venv
+sudo -u telemirror bash -c 'source .venv/bin/activate && bash install.sh'
+sudo -u telemirror cp .env-example .env && sudo chmod 600 .env   # then fill it in
 systemctl enable --now telemirror-panel.service
 ```
 
-The script: grows swap, installs unit symlinks into `/etc/systemd/system/`
-(and drops the dangling links of the pre-project units), drops the cron file,
-runs `daemon-reload`. It does **not** start any mirror — create a project in
-the bot (📁 Проекты → ➕ Новый проект) and press ▶️ Запустить there, or by hand:
-`systemctl enable --now telemirror@<key>.service`.
+Anything that writes into the repo by hand — `telemirror.login`, `git pull`,
+`projects migrate` — runs as `sudo -u telemirror …`: a file root creates there
+(a session is `chmod 600`) is one the services can't read.
+
+The script: creates the `telemirror` user and gives it the repo, grows swap,
+installs root-owned copies of the units into `/etc/systemd/system/` and the
+polkit rule into `/etc/polkit-1/rules.d/`, drops the cron file, runs
+`daemon-reload`. It does **not** start any mirror — create a project in the
+bot (📁 Проекты → ➕ Новый проект) and press ▶️ Запустить there.
+
+Units are copies, not symlinks into the repo: the repo is the `telemirror`
+user's, and a unit file it could edit would run as whatever user it says.
+
+**Turned on for boot = `projects/autostart.list`, not `systemctl enable`.**
+The panel starts/stops units through polkit, which can limit start/stop to our
+units but not the right to enable unit files (that one would let the user
+enable anything). So ▶️/⏹ in the panel start/stop the unit and keep it on the
+list; `telemirror-autostart.service` (root, no repo code — a `grep` that lets
+only our unit names through) starts the listed ones on boot. By hand:
+`systemctl start telemirror@<key>.service` and add the unit to the list.
 
 Then check the whole installation (also ⚙️ Настройки → 🧾 Диагностика сервера
 in the bot): `.env`, the bot's token, the database and its tables, the unit
@@ -66,12 +95,31 @@ links, the timers, the panel, every project's session, config and mirror.
 Read-only; exit code 1 when something is ❌.
 
 ```bash
-.venv/bin/python -m telemirror.selfcheck
+sudo -u telemirror .venv/bin/python -m telemirror.selfcheck
 ```
 
-Units are symlinks into the repo, the cron file is a copy. If you edit
-`deploy/cron.d/telemirror-tmp`, re-run `bootstrap.sh` (or copy it by hand); if
-you edit a unit, `git pull` + `systemctl daemon-reload` is enough.
+Units, the polkit rule and the cron file are copies: after any of them changes
+in the repo, re-run `sudo deploy/bootstrap.sh` (the selfcheck says when a unit
+differs from the repo's).
+
+## Moving from `/root/telemirror` (running as root)
+
+Before the `telemirror` user the repo lived in `/root/telemirror` and every unit
+ran as root. Once:
+
+```bash
+systemctl stop 'telemirror@*.service' 'telemirror-past@*.service' telemirror-panel.service
+mv /root/telemirror /opt/telemirror
+cd /opt/telemirror && git pull
+rm -rf .venv                     # a venv records its own path: make it anew (Installation)
+sudo deploy/bootstrap.sh         # what was `systemctl enable`d moves to projects/autostart.list
+# the venv as in Installation, then:
+systemctl enable --now telemirror-panel.service
+systemctl start telemirror-autostart.service   # the mirrors that were on
+```
+
+A `session:` / `config:` in a `project.yml` given as an absolute `/root/...`
+path has to be changed by hand (relative ones — the panel's — move with the repo).
 
 ## Migrating from the pre-project units
 
@@ -81,12 +129,12 @@ Before projects there was one mirror (`telemirror.service` on
 both on the `.env` session. Once, after `git pull`:
 
 ```bash
-cd /root/telemirror
+cd /opt/telemirror
 systemctl disable --now telemirror.service telemirror-panel.service
 systemctl stop telemirror-past-courses.service telemirror-past-live.service 2>/dev/null || true
-.venv/bin/python -m telemirror.projects migrate   # projects/live + projects/crs, the .env session
-sudo deploy/bootstrap.sh                          # new unit links, the old ones removed
-systemctl enable --now telemirror@live.service telemirror-panel.service
+sudo -u telemirror .venv/bin/python -m telemirror.projects migrate   # projects/live + projects/crs, the .env session
+sudo deploy/bootstrap.sh                          # new units, the old ones removed
+systemctl enable --now telemirror-panel.service   # then ▶️ Запустить on 🪞 live in the bot
 journalctl -u telemirror@live.service -f
 ```
 
@@ -97,8 +145,10 @@ does nothing for a project that already exists.
 
 ## A project's mirror
 
+Turned on and off in the panel (▶️ / ⏹), which also keeps it on
+`projects/autostart.list` for boot. Its journal:
+
 ```bash
-systemctl enable --now telemirror@<key>.service
 journalctl -u telemirror@<key>.service -f
 ```
 
@@ -165,8 +215,10 @@ journalctl -u telemirror-panel.service -f
   they are stopped or crash-looping. It talks to Telegram as a bot; a userbot
   session it opens only for a sign-in by phone. If the panel itself gives up
   (`StartLimitBurst`), `OnFailure=telemirror-alert@` reports it.
-- Runs as root like the other units: it calls `systemctl`/`journalctl`, but only
-  for the units of existing projects and the two timers (no user input in argv).
+- Runs as the `telemirror` user, like the mirrors. It calls `systemctl` only for
+  the units of existing projects and the three timers (no user input in argv);
+  polkit (`50-telemirror.rules`) lets it start/stop/restart exactly those, and
+  `systemd-journal` (`SupplementaryGroups=`) lets it read their journal.
 - Notifications: the panel polls `systemctl show` every 30 s and messages the
   admins about finished/failed runs and mirror crashes, and resumes paused
   mirrors.
@@ -195,15 +247,13 @@ Don't leave the VS Code Remote Server running in production — it uses
 ## Updating
 
 ```bash
-cd /root/telemirror && git pull
-systemctl daemon-reload            # the units are symlinks into the repo: picks up their changes
+cd /opt/telemirror && sudo -u telemirror git pull
+sudo deploy/bootstrap.sh           # only if deploy/ changed: units, polkit, cron are copies
 systemctl restart 'telemirror@*.service' telemirror-panel.service
 ```
 
-A new unit in the repo (e.g. `telemirror-report.{timer,service}`) has no
-symlink yet: re-run `sudo deploy/bootstrap.sh` once (idempotent) — it links
-and enables the timers. `python -m telemirror.selfcheck` says when that's
-needed (❌ Юниты systemd: не установлены …).
+The selfcheck says when `bootstrap.sh` is due (⚠️ Юниты systemd: отличаются …,
+❌ … не установлены).
 
 ## Notes
 
@@ -216,10 +266,10 @@ needed (❌ Юниты systemd: не установлены …).
   1-vCPU host) by resolution and assumes ~30 fps, so a 60 fps clip takes about
   twice as long as predicted. To watermark longer clips, raise the budget or
   provision 2+ cores; on a different host, re-measure the ratio.
-- **Strict sandboxing is not enabled** (`ProtectHome`, `ProtectSystem=strict`):
-  it breaks `__pycache__` writes under `/root/telemirror`, and the payoff for
-  a solo bot is small. `PrivateTmp`, `NoNewPrivileges`, `ProtectSystem=full`
-  are kept.
+- **`ProtectSystem=strict` is not enabled**: the mirrors write all over the
+  repo (`projects/`, `sessions/`, `__pycache__`), and listing every path isn't
+  worth it with a dedicated user that owns only the repo. `PrivateTmp`,
+  `NoNewPrivileges`, `ProtectSystem=full` and `ProtectHome` are on.
 - **The `/tmp` cleanup cron** mainly matters for manual `telemirror.past` runs
   outside systemd — the units themselves clean up their temp files via
   `PrivateTmp=true`.

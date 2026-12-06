@@ -137,6 +137,30 @@ def write_json(path: Path, data) -> None:
     atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=1))
 
 
+def autostart_path() -> Path:
+    """Units started on boot (a project's live mirror, a timer), one per line —
+    written by the panel, read by telemirror-autostart.service. It stands in for
+    ``systemctl enable``: the panel runs as the ``telemirror`` user, and polkit
+    can't limit the right to enable unit files to our own units."""
+    return PROJECTS_DIR / "autostart.list"
+
+
+def autostart_units() -> List[str]:
+    try:
+        return [line for line in autostart_path().read_text(encoding="utf-8").split() if line]
+    except FileNotFoundError:
+        return []
+
+
+def set_autostart(unit: str, on: bool) -> None:
+    units = set(autostart_units())
+    if (unit in units) == on:
+        return
+    units = units | {unit} if on else units - {unit}
+    autostart_path().parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(autostart_path(), "".join(f"{u}\n" for u in sorted(units)))
+
+
 def load_chat_names(key: str) -> Dict[int, str]:
     """{} when the file is missing or broken."""
     try:

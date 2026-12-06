@@ -3,6 +3,7 @@ config load in a real subprocess, and the panel's 🧾 Диагностика с
 
 import json
 import re
+import shutil
 from pathlib import Path
 
 import psycopg
@@ -37,8 +38,8 @@ def dotenv(monkeypatch):
 
 def test_units_are_the_ones_bootstrap_installs():
     script = (REPO / "deploy" / "bootstrap.sh").read_text(encoding="utf-8")
-    loop = script.split("for unit in \\", 1)[1].split("; do", 1)[0]
-    assert tuple(re.findall(r"telemirror[\w@.-]+", loop)) == selfcheck.UNITS
+    listed = script.split("\nUNITS=(", 1)[1].split(")", 1)[0]
+    assert tuple(re.findall(r"telemirror[\w@.-]+", listed)) == selfcheck.UNITS
     assert all((REPO / "deploy" / "systemd" / u).is_file() for u in selfcheck.UNITS)
 
 
@@ -134,10 +135,9 @@ def test_unit_files(tmp_path, monkeypatch):
     (check,) = selfcheck.check_units()
     assert check.status == FAIL and "bootstrap.sh" in check.hint
     for unit in selfcheck.UNITS:
-        (tmp_path / unit).symlink_to(REPO / "deploy" / "systemd" / unit)
+        shutil.copyfile(REPO / "deploy" / "systemd" / unit, tmp_path / unit)
     assert selfcheck.check_units() == [Check(OK, "Юниты systemd", f"все {len(selfcheck.UNITS)} установлены")]
-    (tmp_path / "telemirror-panel.service").unlink()
-    (tmp_path / "telemirror-panel.service").write_text("[Unit]\n")  # a copy, not the repo's file
+    (tmp_path / "telemirror-panel.service").write_text("[Unit]\n")  # changed in the repo since bootstrap
     (check,) = selfcheck.check_units()
     assert check.status == WARN and "telemirror-panel.service" in check.hint
 
@@ -162,7 +162,7 @@ def project(tmp_path, monkeypatch):
 
 
 def test_live_mirror(project, monkeypatch):
-    props = {"UnitFileState": "disabled", "ActiveState": "inactive"}
+    props = {"ActiveState": "inactive"}
     monkeypatch.setattr(selfcheck, "_show", lambda unit, *p: props)
     answer = {"code": 204}
 
@@ -178,9 +178,8 @@ def test_live_mirror(project, monkeypatch):
         return selfcheck._check_live(project, "🪞 Зеркало")
 
     assert live().status == OFF  # turned off in the panel
-    props["UnitFileState"] = "enabled"
+    projects.set_autostart("telemirror@live.service", True)
     assert live().status == FAIL and "journalctl -u telemirror@live.service" in live().hint
-    (projects.PROJECTS_DIR).mkdir()
     (projects.PROJECTS_DIR / ".resume.json").write_text(json.dumps(
         [{"after": "telemirror-past@crs.service", "resume": ["telemirror@live.service"]}]))
     assert live() == Check(OFF, "🪞 Зеркало: зеркало", "на паузе, пока работает telemirror-past@crs.service")

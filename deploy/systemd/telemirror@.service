@@ -28,10 +28,12 @@ WatchdogSignal=SIGTERM
 # READY=1 is sent after connect + get_me(); on a cold boot the DB/network can
 # come up slowly — the deadline is generous, a real hang is still bounded.
 TimeoutStartSec=300
-WorkingDirectory=/root/telemirror
+User=telemirror
+Group=telemirror
+WorkingDirectory=/opt/telemirror
 # projects/%i/project.yml: session, mirror config, health port.
 Environment=TELEMIRROR_PROJECT=%i
-ExecStart=/root/telemirror/.venv/bin/python -u -m telemirror.live
+ExecStart=/opt/telemirror/.venv/bin/python -u -m telemirror.live
 Restart=always
 RestartSec=10
 # Exponential backoff 10s → 120s; retries are unlimited within the burst
@@ -49,6 +51,7 @@ MemoryMax=1400M
 PrivateTmp=true
 NoNewPrivileges=true
 ProtectSystem=full
+ProtectHome=true
 Nice=10
 
 [Install]

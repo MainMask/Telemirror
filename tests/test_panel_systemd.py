@@ -116,3 +116,32 @@ def test_a_unit_that_fails_its_check_doesnt_hide_the_others(demo):
     rec = _Recorder(out=SHOW_ACTIVE)
     states = run(status.unit_states(Systemd(runner=rec), ["telemirror@ghost.service", demo.live_unit]))
     assert states[0] is None and states[1].running
+
+
+def test_enable_and_disable_keep_the_boot_list(demo):
+    """No ``systemctl enable`` (the panel's user has no right to it): start/stop
+    plus projects.autostart_path(), which telemirror-autostart.service reads on boot."""
+    rec = _Recorder()
+    sysd = Systemd(runner=rec)
+    run(sysd.enable(demo.live_unit))
+    run(sysd.enable("telemirror-health.timer"))
+    assert rec.calls == [["systemctl", "--no-block", "start", demo.live_unit],
+                         ["systemctl", "--no-block", "start", "telemirror-health.timer"]]
+    assert projects.autostart_path().read_text() == f"telemirror-health.timer\n{demo.live_unit}\n"
+    run(sysd.disable(demo.live_unit))
+    assert rec.calls[-1] == ["systemctl", "--no-block", "stop", demo.live_unit]
+    assert projects.autostart_units() == ["telemirror-health.timer"]
+
+
+def test_a_failed_start_isnt_listed_a_failed_stop_is_unlisted(demo):
+    sysd = Systemd(runner=_Recorder(rc=1, out="Access denied"))
+    with pytest.raises(SystemdError):
+        run(sysd.enable(demo.live_unit))
+    assert projects.autostart_units() == []
+    projects.set_autostart(demo.live_unit, True)
+    with pytest.raises(SystemdError):
+        run(sysd.disable(demo.live_unit))
+    assert projects.autostart_units() == []
+    with pytest.raises(ValueError):  # not ours: neither listed nor run
+        run(Systemd(runner=_Recorder()).enable("sshd.service"))
+    assert projects.autostart_units() == []
