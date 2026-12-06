@@ -23,11 +23,13 @@ Type=notify
 NotifyAccess=main
 WatchdogSec=600
 WatchdogSignal=SIGTERM
-WorkingDirectory=/root/telemirror
+User=telemirror
+Group=telemirror
+WorkingDirectory=/opt/telemirror
 Environment=TELEMIRROR_PROJECT=%i
 # Same config the live mirror reads; only directions with past_mode: are
 # replayed, already-mirrored messages are deduped by the DB.
-ExecStart=/root/telemirror/.venv/bin/python -u -m telemirror.past
+ExecStart=/opt/telemirror/.venv/bin/python -u -m telemirror.past
 # A replay stopped by SIGTERM (⏹, Conflicts=) exits 143 (telemirror.past's
 # STOPPED_EXIT): a clean stop, not a failure — and not 0, so the panel doesn't
 # report it as finished.
@@ -42,6 +44,7 @@ MemoryMax=1400M
 PrivateTmp=true
 NoNewPrivileges=true
 ProtectSystem=full
+ProtectHome=true
 Nice=10
 
 # No [Install] — started on demand (the control panel or systemctl start).

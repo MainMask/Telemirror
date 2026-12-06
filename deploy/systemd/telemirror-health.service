@@ -3,9 +3,12 @@ Description=telemirror — check the live mirror for flapping/hangs
 
 [Service]
 Type=oneshot
-WorkingDirectory=/root/telemirror
-ExecStart=/root/telemirror/.venv/bin/python -m telemirror.health
+User=telemirror
+Group=telemirror
+WorkingDirectory=/opt/telemirror
+ExecStart=/opt/telemirror/.venv/bin/python -m telemirror.health
 TimeoutStartSec=90
 NoNewPrivileges=true
 ProtectSystem=full
+ProtectHome=true
 Nice=10

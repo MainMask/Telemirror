@@ -444,8 +444,9 @@ def test_a_mirror_on_a_shared_session_asks_then_replaces_the_other(env):
     assert "🪞 Зеркало · зеркало" in env.last_text() and "будет выключено" in env.last_text()
     env.press("✅ Да")
     # a mirror replaces the other for good: no resume, and not on the next boot either
-    assert ["systemctl", "--no-block", "disable", "--now", env.live.live_unit] in env.fake.calls
-    assert ["systemctl", "--no-block", "enable", "--now", other.live_unit] in env.fake.calls
+    assert ["systemctl", "--no-block", "stop", env.live.live_unit] in env.fake.calls
+    assert ["systemctl", "--no-block", "start", other.live_unit] in env.fake.calls
+    assert projects.autostart_units() == [other.live_unit]  # on boot too, the replaced one not
     assert turns.load() == []
 
 
@@ -459,7 +460,7 @@ def test_a_restart_on_a_busy_session_turns_the_other_mirror_off(env):
     env.press("🔁 Перезапустить")
     assert "🎓 Курсы · зеркало" in env.last_text() and "будет выключено" in env.last_text()
     env.press("✅ Да")
-    assert ["systemctl", "--no-block", "disable", "--now", other.live_unit] in env.fake.calls
+    assert ["systemctl", "--no-block", "stop", other.live_unit] in env.fake.calls
     assert ["systemctl", "--no-block", "restart", env.live.live_unit] in env.fake.calls
 
 
@@ -479,7 +480,7 @@ def test_a_project_without_its_config_file_is_not_started(env):
     env.press("▶️ Запустить")
     answer = env.session.of(AnswerCallbackQuery)[-1]
     assert answer.show_alert and "не найден" in answer.text
-    assert not any("enable" in c for c in env.fake.calls)
+    assert not any("start" in c for c in env.fake.calls)
 
 
 def test_write_buttons_are_hidden_and_refused_without_the_config_file(env):
@@ -499,7 +500,7 @@ def test_stop_needs_a_fresh_confirmation(env, monkeypatch):
     _open_card(env)
     env.press("⏹ Остановить")
     yes = env.press("✅ Да")
-    assert ["systemctl", "--no-block", "disable", "--now", env.live.live_unit] in env.fake.calls
+    assert ["systemctl", "--no-block", "stop", env.live.live_unit] in env.fake.calls
     env.fake.calls.clear()
     env.feed(callback_update(yes))  # the same «Да» again
     assert env.fake.calls == []
@@ -530,7 +531,7 @@ def test_rename_icon_and_delete_project(env):
     assert "будут остановлены" in env.last_text()
     env.press("🗑 Да, удалить")
     assert projects.list_projects() == []
-    assert ["systemctl", "--no-block", "disable", "--now", env.live.live_unit] in env.fake.calls
+    assert ["systemctl", "--no-block", "stop", env.live.live_unit] in env.fake.calls
     assert "удалён" in env.last_text() and "projects/.deleted/" in env.last_text()
     archived = list((projects.PROJECTS_DIR / ".deleted").glob(f"{env.live.key}-*/mirror.config.yml"))
     assert len(archived) == 1  # undoable: move it back
@@ -1254,13 +1255,15 @@ def test_monitoring_timers_switch_on_and_off(env):
     env.type("⚙️ Настройки")
     assert "🩺 Оповещение о сбоях: выкл" in env.labels()
     env.press("🩺 Оповещение о сбоях")  # a switch: no question, one tap back
-    assert ["systemctl", "--no-block", "enable", "--now", "telemirror-health.timer"] in env.fake.calls
+    assert ["systemctl", "--no-block", "start", "telemirror-health.timer"] in env.fake.calls
+    assert projects.autostart_units() == ["telemirror-health.timer"]
     assert env.last_text().startswith("▶️ Включено: 🩺 Оповещение о сбоях.")
     env.fake.states["telemirror-restart.timer"] = "active"
     env.press("🔄 Обновить")
     env.press("🔁 Перезапуск по расписанию")
     assert "только после" in env.last_text()  # what turning it off changes, in its note
-    assert ["systemctl", "--no-block", "disable", "--now", "telemirror-restart.timer"] in env.fake.calls
+    assert ["systemctl", "--no-block", "stop", "telemirror-restart.timer"] in env.fake.calls
+    assert projects.autostart_units() == ["telemirror-health.timer"]
 
 
 def test_selfcheck_screen(env, monkeypatch):
@@ -2034,7 +2037,7 @@ def test_dedup_hours_parameter(env):
 def test_weekly_report_timer_switch(env):
     env.type("⚙️ Настройки")
     env.press("📈 Сводка за неделю")
-    assert ["systemctl", "--no-block", "enable", "--now", "telemirror-report.timer"] in env.fake.calls
+    assert ["systemctl", "--no-block", "start", "telemirror-report.timer"] in env.fake.calls
 
 def test_a_prompt_that_failed_to_send_leaves_the_step_its_data():
     """Regression: the step's data was saved only after its prompt was sent —

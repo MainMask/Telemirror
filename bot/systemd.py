@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import Awaitable, Callable, Optional, Sequence
 
 from bot import settings
-from telemirror.projects import ProjectError, load_project
+from telemirror.projects import ProjectError, load_project, set_autostart
 
 Runner = Callable[[Sequence[str]], Awaitable[tuple[int, str]]]
 
@@ -173,12 +173,17 @@ class Systemd:
         await self._control("stop", unit)
 
     async def enable(self, unit: str) -> None:
-        """Start now and on every boot (a mirror the admin turned on)."""
-        await self._control("enable", unit, "--now")
+        """Start now and on every boot (a mirror the admin turned on). Boot is
+        ``projects.autostart_path()``, not ``systemctl enable`` (see there);
+        listed only once its start is queued."""
+        await self._control("start", unit)
+        set_autostart(unit, True)
 
     async def disable(self, unit: str) -> None:
-        """Stop now and not on boot (a mirror the admin turned off)."""
-        await self._control("disable", unit, "--now")
+        """Stop now and not on boot (a mirror the admin turned off); off the
+        boot list first, so a failed stop doesn't bring it back on the next boot."""
+        set_autostart(_check(unit), False)
+        await self._control("stop", unit)
 
     async def restart(self, unit: str) -> None:
         await self._control("restart", unit)

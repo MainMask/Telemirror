@@ -16,9 +16,13 @@ OnFailure=telemirror-alert@%n.service
 
 [Service]
 Type=simple
-WorkingDirectory=/root/telemirror
+User=telemirror
+Group=telemirror
+# journalctl -u of our own units (the cards' journal, the alert's tail)
+SupplementaryGroups=systemd-journal
+WorkingDirectory=/opt/telemirror
 # Without PANEL_BOT_TOKEN in .env this exits 0 (panel disabled) and stays down.
-ExecStart=/root/telemirror/.venv/bin/python -u -m bot
+ExecStart=/opt/telemirror/.venv/bin/python -u -m bot
 Restart=on-failure
 RestartSec=10
 # /run/telemirror-panel: the TASK_MODULE/TASK_ARGS env files read by telemirror-task@.service.
@@ -33,6 +37,7 @@ MemoryMax=600M
 PrivateTmp=true
 NoNewPrivileges=true
 ProtectSystem=full
+ProtectHome=true
 Nice=5
 
 [Install]

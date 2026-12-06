@@ -15,6 +15,7 @@ must report); a project's config is loaded in a subprocess instead.
 The panel shows the same list (⚙️ Настройки → 🧾 Диагностика сервера).
 """
 
+import filecmp
 import json
 import os
 import shutil
@@ -41,7 +42,8 @@ OK, WARN, FAIL, OFF = "✅", "⚠️", "❌", "⚪"
 # What deploy/bootstrap.sh links into SYSTEMD_DIR (a test keeps them equal).
 UNITS = (
     "telemirror@.service", "telemirror-past@.service", "telemirror-task@.service",
-    "telemirror-alert@.service", "telemirror-restart.service", "telemirror-restart.timer",
+    "telemirror-alert@.service", "telemirror-autostart.service", "telemirror-restart.service",
+    "telemirror-restart.timer",
     "telemirror-health.service", "telemirror-health.timer", "telemirror-report.service",
     "telemirror-report.timer", "telemirror-panel.service",
 )
@@ -147,19 +149,20 @@ def check_database() -> List[Check]:
 
 
 def check_units() -> List[Check]:
+    """bootstrap.sh installs copies: one that differs from the repo's is outdated."""
     missing, foreign = [], []
     for unit in UNITS:
-        link = SYSTEMD_DIR / unit
-        if not link.exists():
+        installed = SYSTEMD_DIR / unit
+        if not installed.exists():
             missing.append(unit)
-        elif link.resolve() != (REPO_DIR / "deploy" / "systemd" / unit).resolve():
+        elif not filecmp.cmp(installed, REPO_DIR / "deploy" / "systemd" / unit, shallow=False):
             foreign.append(unit)
     out = []
     if missing:
         out.append(Check(FAIL, "Юниты systemd", f"не установлены: {', '.join(missing)} — "
                                                 "выполните sudo deploy/bootstrap.sh"))
     if foreign:
-        out.append(Check(WARN, "Юниты systemd", f"установлены не из {REPO_DIR}: {', '.join(foreign)} — "
+        out.append(Check(WARN, "Юниты systemd", f"отличаются от {REPO_DIR}/deploy/systemd: {', '.join(foreign)} — "
                                                 "выполните sudo deploy/bootstrap.sh"))
     return out or [Check(OK, "Юниты systemd", f"все {len(UNITS)} установлены")]
 
@@ -221,9 +224,9 @@ def check_project(project: Project, systemd: bool) -> List[Check]:
 
 def _check_live(project: Project, name: str) -> Check:
     what = f"{name}: зеркало"
-    props = _show(project.live_unit, "UnitFileState", "ActiveState")
+    props = _show(project.live_unit, "ActiveState")
     active = props.get("ActiveState", "")
-    if props.get("UnitFileState") != "enabled":
+    if project.live_unit not in projects.autostart_units():
         return Check(OFF, what, "выключено")
     if active != "active":
         after = _paused(project.live_unit)

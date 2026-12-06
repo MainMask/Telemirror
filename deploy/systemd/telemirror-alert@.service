@@ -4,10 +4,15 @@ Description=telemirror — alert that %i entered failed state
 
 [Service]
 Type=oneshot
-WorkingDirectory=/root/telemirror
-ExecStart=/root/telemirror/.venv/bin/python -m telemirror.alert %i
+User=telemirror
+Group=telemirror
+# journalctl -u of our own units (the cards' journal, the alert's tail)
+SupplementaryGroups=systemd-journal
+WorkingDirectory=/opt/telemirror
+ExecStart=/opt/telemirror/.venv/bin/python -m telemirror.alert %i
 # Budget: journalctl 10 s + 20 s per admin (sent one by one) + Python start-up.
 TimeoutStartSec=120
 NoNewPrivileges=true
 ProtectSystem=full
+ProtectHome=true
 Nice=10

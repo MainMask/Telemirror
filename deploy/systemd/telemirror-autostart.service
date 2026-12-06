@@ -1,0 +1,17 @@
+[Unit]
+Description=telemirror — start the mirrors and timers turned on in the panel (on boot)
+Documentation=https://github.com/MainMask/telemirror
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Stands in for `systemctl enable`, which the panel (user telemirror) has no
+# right to: polkit can't limit enabling unit files to our own units. The panel
+# keeps the list in projects/autostart.list (telemirror.projects.autostart_path).
+# The list is the telemirror user's file and this runs as root: so no repo code
+# here, and only names of our units pass — anything else in the file is dropped.
+ExecStart=/bin/sh -c 'grep -sxE "telemirror@[a-z0-9-]+\\.service|telemirror-(health|restart|report)\\.timer" /opt/telemirror/projects/autostart.list | xargs -r systemctl --no-block start'
+
+[Install]
+WantedBy=multi-user.target
