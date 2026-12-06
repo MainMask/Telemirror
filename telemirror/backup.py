@@ -56,7 +56,7 @@ def dump(dsn: str) -> bytes:
     params = conninfo_to_dict(dsn)
     password = params.pop("password", None)
     env = {**os.environ, "PGPASSWORD": str(password)} if password else None
-    argv = ["pg_dump", "--no-owner", "--no-privileges", f"--dbname={make_conninfo(**params)}"]
+    argv = ["pg_dump", "--no-owner", "--no-privileges", f"--dbname={make_conninfo('', **params)}"]
     result = subprocess.run(argv, env=env, capture_output=True,
                             timeout=DUMP_TIMEOUT_SEC, check=False)
     if result.returncode != 0:
