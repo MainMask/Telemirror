@@ -1,4 +1,4 @@
-# deploy/ — running telemirror on a VPS under systemd
+# deploy/ — running Telemirror on a VPS under systemd
 
 The wiring for keeping each project's mirror running 24/7, its history
 replays and maintenance runs. Built for bare-metal Ubuntu with systemd — the
@@ -59,7 +59,7 @@ back).
 ## Installation
 
 ```bash
-git clone https://github.com/MainMask/telemirror.git /opt/telemirror
+git clone https://github.com/MainMask/Telemirror.git /opt/telemirror
 cd /opt/telemirror
 sudo deploy/bootstrap.sh          # the telemirror user, units, polkit — the repo is now its own
 sudo -u telemirror env UV_PYTHON_INSTALL_DIR=/usr/local/lib/uv-python \

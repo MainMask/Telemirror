@@ -1,6 +1,6 @@
 [Unit]
-Description=telemirror — history replay of project %i
-Documentation=https://github.com/MainMask/telemirror
+Description=Telemirror — history replay of project %i
+Documentation=https://github.com/MainMask/Telemirror
 After=network-online.target postgresql.service
 Wants=network-online.target
 # Uses the project's session — starting the replay stops its live mirror. The

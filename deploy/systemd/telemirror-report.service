@@ -1,5 +1,5 @@
 [Unit]
-Description=telemirror — send the weekly report of the live mirrors to the panel's admins
+Description=Telemirror — send the weekly report of the live mirrors to the panel's admins
 
 [Service]
 Type=oneshot

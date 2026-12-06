@@ -1,5 +1,5 @@
 [Unit]
-Description=telemirror — scheduled clean restart of the projects' live mirrors
+Description=Telemirror — scheduled clean restart of the projects' live mirrors
 OnFailure=telemirror-alert@%n.service
 
 [Service]

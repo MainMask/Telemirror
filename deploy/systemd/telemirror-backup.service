@@ -1,5 +1,5 @@
 [Unit]
-Description=telemirror — send the weekly backup (database, sessions, projects) to the panel's admins
+Description=Telemirror — send the weekly backup (database, sessions, projects) to the panel's admins
 After=network-online.target postgresql.service
 Wants=network-online.target
 OnFailure=telemirror-alert@%n.service

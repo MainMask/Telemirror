@@ -1,5 +1,5 @@
 [Unit]
-Description=telemirror — periodic health check of the live mirror
+Description=Telemirror — periodic health check of the live mirror
 
 [Timer]
 OnBootSec=5min

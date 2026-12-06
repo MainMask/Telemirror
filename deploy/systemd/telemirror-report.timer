@@ -1,5 +1,5 @@
 [Unit]
-Description=telemirror — weekly report of the live mirrors (Mondays, 10:00)
+Description=Telemirror — weekly report of the live mirrors (Mondays, 10:00)
 
 [Timer]
 OnCalendar=Mon *-*-* 10:00:00
