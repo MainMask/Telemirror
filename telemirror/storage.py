@@ -566,7 +566,8 @@ class PostgresDatabase(Database):
             await cursor.executemany(
                 """
                 INSERT INTO binding_id
-                (original_id, original_channel, mirror_id, mirror_channel, mirror_topic_id, source_topic_id, source_media_id)
+                (original_id, original_channel, mirror_id, mirror_channel, mirror_topic_id, source_topic_id,
+                 source_media_id)
                 VALUES (%s, %s, %s, %s, %s, %s, %s)
                 """,
                 entity,
@@ -589,7 +590,8 @@ class PostgresDatabase(Database):
             cursor.row_factory = class_row(MirrorMessage)
             await cursor.execute(
                 """
-                SELECT original_id, original_channel, mirror_id, mirror_channel, mirror_topic_id, source_topic_id, source_media_id
+                SELECT original_id, original_channel, mirror_id, mirror_channel, mirror_topic_id, source_topic_id,
+                       source_media_id
                 FROM binding_id
                 WHERE original_channel = %s
                 AND original_id = ANY(%s)
@@ -647,7 +649,8 @@ class PostgresDatabase(Database):
         async with self.__pg_cursor() as cursor:
             cursor.row_factory = class_row(MirrorMessage)
             await cursor.execute(
-                "SELECT original_id, original_channel, mirror_id, mirror_channel, mirror_topic_id, source_topic_id, source_media_id "
+                "SELECT original_id, original_channel, mirror_id, mirror_channel, mirror_topic_id, source_topic_id, "
+                "source_media_id "
                 "FROM binding_id "
                 "WHERE original_channel = %s AND mirror_channel = %s",
                 (original_channel, mirror_channel),

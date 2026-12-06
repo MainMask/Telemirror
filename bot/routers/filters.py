@@ -334,8 +334,8 @@ async def show_filter(message: Message, edit: bool, project: Project, c: FltCB, 
     lists = [n for n, a in enumerate(args) if a.kind in filtercatalog.LIST_KINDS]
     k = c.k if c.k in lists else (lists[0] if lists else -1)
     count = len(configedit.filters_of(info.data, c.d))
-    lines = [f"{head(filtercatalog.display_name(name))} · " + ("для всего проекта" if c.d < 0 else f"направление № {c.d + 1}")
-             + f" · № {c.f + 1} из {count}"]
+    scope = "для всего проекта" if c.d < 0 else f"направление № {c.d + 1}"
+    lines = [f"{head(filtercatalog.display_name(name))} · {scope} · № {c.f + 1} из {count}"]
     if name in filtercatalog.ABOUT:
         lines.append(esc(filtercatalog.ABOUT[name]))
     # the list opened below says its count itself

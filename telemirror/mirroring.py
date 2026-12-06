@@ -847,7 +847,8 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
 
         `FloodWaitError`/`FloodPremiumWaitError` propagate from either attempt
         (`_fan_out` persists the rows of the targets already sent before
-        they leave it), same contract as every send in this module. A ``MediaCaptionTooLongError`` from either attempt is
+        they leave it), same contract as every send in this module. A
+        ``MediaCaptionTooLongError`` from either attempt is
         dispatched to `on_caption_too_long(context_suffix)` — the caller's
         caption-split fallback, which fully handles the target (tracking
         included) — and the target is then skipped. Without a hook

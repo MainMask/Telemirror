@@ -293,7 +293,8 @@ def test_set_direction_refs_refuses_duplicate_of_other_direction(tmp_path):
     fp = _fp(project, 1)
     run(_store().update(project, lambda d: ce.set_direction_refs(d, 1, fp, "to", ["-1002222222222"])))
     with pytest.raises(cp.ConfigError) as e:
-        run(_store().update(project, lambda d: ce.set_direction_refs(d, 1, _fp(project, 1), "from", ["-1001111111111"])))
+        run(_store().update(project,
+                            lambda d: ce.set_direction_refs(d, 1, _fp(project, 1), "from", ["-1001111111111"])))
     assert e.value.code == "duplicate"
     # its own pair doesn't clash with itself
     run(_store().update(project, lambda d: ce.set_direction_refs(d, 0, _fp(project, 0), "to", ["-1002222222222"])))
@@ -301,7 +302,8 @@ def test_set_direction_refs_refuses_duplicate_of_other_direction(tmp_path):
 
 def test_set_direction_values(tmp_path):
     project = _project(tmp_path, WITH_FILTERS)
-    run(_store().update(project, lambda d: ce.set_direction_value(d, 1, _fp(project, 1), "past_mode", {"full_history": True})))
+    run(_store().update(project,
+                        lambda d: ce.set_direction_value(d, 1, _fp(project, 1), "past_mode", {"full_history": True})))
     run(_store().update(project, lambda d: ce.set_direction_value(d, 0, _fp(project, 0), "send_delay", 1.5)))
     data = yaml.safe_load(project.config_path.read_text(encoding="utf-8"))
     assert data["directions"][1]["past_mode"] == {"full_history": True, "send_delay": 2.0}  # replay delay kept
@@ -315,7 +317,8 @@ def test_set_direction_values(tmp_path):
 def test_set_global_values(tmp_path):
     project = _project(tmp_path, WITH_FILTERS)
     run(_store().update(project, lambda d: ce.set_global_value(d, "broadcast_channel", -1009999999999)))
-    run(_store().update(project, lambda d: ce.set_global_value(d, "broadcast_targets", [-1001111111111, "-1002222222222#3"])))
+    run(_store().update(project,
+                        lambda d: ce.set_global_value(d, "broadcast_targets", [-1001111111111, "-1002222222222#3"])))
     run(_store().update(project, lambda d: ce.set_global_value(d, "fallback_link_url", "https://t.me/x")))
     data = yaml.safe_load(project.config_path.read_text(encoding="utf-8"))
     assert data["broadcast_channel"] == -1009999999999
@@ -351,9 +354,13 @@ def test_filter_items_add_remove_keep_types(tmp_path):
     items = ce.filter_items(entry, "keywords")
     n = items.index("123")
     removed = []
-    run(_store().update(project, lambda d: removed.append(ce.remove_filter_item(d, -1, 0, ce.fingerprint(entry), "keywords", n))))
+    def remove(d):
+        removed.append(ce.remove_filter_item(d, -1, 0, ce.fingerprint(entry), "keywords", n))
+
+    run(_store().update(project, remove))
     assert removed == ["123"]
-    assert "123" not in yaml.safe_load(project.config_path.read_text(encoding="utf-8"))["filters"][0]["SkipWithKeywordsFilter"]["keywords"]
+    loaded = yaml.safe_load(project.config_path.read_text(encoding="utf-8"))
+    assert "123" not in loaded["filters"][0]["SkipWithKeywordsFilter"]["keywords"]
 
 
 def test_a_filters_last_required_value_isnt_removed(tmp_path):
@@ -385,7 +392,8 @@ def test_filter_edits_refuse_stale_or_uneditable(tmp_path):
         run(_store().update(project, lambda d: ce.add_filter_items(d, -1, 0, "deadbeef", "keywords", ["x"])))
     assert e.value.code == "stale"
     with pytest.raises(cp.ConfigError) as e:
-        run(_store().update(project, lambda d: ce.add_filter_items(d, -1, 2, ce.fingerprint(entries[2]), "format", ["x"])))
+        run(_store().update(project,
+                            lambda d: ce.add_filter_items(d, -1, 2, ce.fingerprint(entries[2]), "format", ["x"])))
     assert e.value.code == "bad_filter"
 
 
@@ -440,7 +448,8 @@ def test_delete_and_move_filters(tmp_path):
     project = _project(tmp_path, WITH_FILTERS)
     entries = ce.filters_of(cs.load(project).data, -1)
     run(_store().update(project, lambda d: ce.move_filter(d, -1, 0, ce.fingerprint(entries[0]), 1)))
-    assert [ce.filter_name(f) for f in _loaded(project)["filters"]][:2] == ["UrlMessageFilter", "SkipWithKeywordsFilter"]
+    names = [ce.filter_name(f) for f in _loaded(project)["filters"]]
+    assert names[:2] == ["UrlMessageFilter", "SkipWithKeywordsFilter"]
     with pytest.raises(cp.ConfigError):  # past the end
         run(_store().update(project, lambda d: ce.move_filter(d, -1, 2, ce.fingerprint(entries[2]), 1)))
     data = cs.load(project).data
@@ -467,7 +476,8 @@ def test_scalar_args_turn_a_bare_entry_into_a_mapping(tmp_path):
 def test_text_format_and_map_items(tmp_path):
     project = _project(tmp_path, WITH_FILTERS)
     fmt = ce.filters_of(cs.load(project).data, -1)[2]
-    run(_store().update(project, lambda d: ce.set_filter_arg(d, -1, 2, ce.fingerprint(fmt), "format", "{message_text}\n— src")))
+    run(_store().update(project,
+                        lambda d: ce.set_filter_arg(d, -1, 2, ce.fingerprint(fmt), "format", "{message_text}\n— src")))
     assert _loaded(project)["filters"][2]["ForwardFormatFilter"]["format"] == "{message_text}\n— src"
     run(_store().update(project, lambda d: ce.add_filter(d, -1, "", "KeywordReplaceFilter", [("a", "b")])))
     n = [ce.filter_name(f) for f in ce.filters_of(cs.load(project).data, -1)].index("KeywordReplaceFilter")

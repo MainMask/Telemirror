@@ -374,13 +374,15 @@ def test_values_of_the_right_type_load(tmp_path):
 
 @pytest.mark.parametrize("filter_yaml, error", [
     ("SkipWithUrlFilter: {blacklist: ads.com}", "filters: SkipWithUrlFilter.blacklist must be Set[str], got 'ads.com'"),
-    ("SkipWithKeywordsFilter: {keywords: spam}", "filters: SkipWithKeywordsFilter.keywords must be set[str], got 'spam'"),
+    ("SkipWithKeywordsFilter: {keywords: spam}",
+     "filters: SkipWithKeywordsFilter.keywords must be set[str], got 'spam'"),
     ('SkipUrlFilter: {skip_mention: "false"}', "filters: SkipUrlFilter.skip_mention must be bool, got 'false'"),
     ("DocumentFilenameFilter: {suffix: 5}", "filters: DocumentFilenameFilter.suffix must be str, got 5"),
     ("UrlMessageFilter: {placeholder: 123}", "filters: UrlMessageFilter.placeholder must be str, got 123"),
     ('StripFooterFilter: {max_lines: "3"}', "filters: StripFooterFilter.max_lines must be int, got '3'"),
     # **config: Any, yet never a NaN/inf (a NaN-alpha stamp, a limit turned off)
-    ("WatermarkRemovalFilter: {stamp_opacity: .nan}", "filters: WatermarkRemovalFilter.stamp_opacity must be a finite number, got nan"),
+    ("WatermarkRemovalFilter: {stamp_opacity: .nan}",
+     "filters: WatermarkRemovalFilter.stamp_opacity must be a finite number, got nan"),
 ])
 def test_a_filter_arg_of_the_wrong_type_is_refused(tmp_path, filter_yaml, error):
     """«blacklist: ads.com» became the set of its letters, «"false"» a truthy
