@@ -32,7 +32,7 @@ from decouple import AutoConfig
 
 from telemirror import projects
 from telemirror.misc import systemctl
-from telemirror.misc.dsn import build_dsn
+from telemirror.misc.dsn import env_dsn
 from telemirror.misc.jsession import load_jsession
 from telemirror.notify import parse_admins
 from telemirror.projects import REPO_DIR, Project, ProjectError
@@ -131,12 +131,9 @@ def check_database() -> List[Check]:
     if _env("USE_MEMORY_DB", default=False, cast=bool):
         return [Check(WARN, "База", "USE_MEMORY_DB: после перезапуска зеркало не помнит скопированное — "
                                     "правки и удаления не дойдут, повтор поста может дать дубль")]
-    url = _env("DATABASE_URL", default=None)
-    host = _env("DB_HOST", default=None)
-    if not url and not host:
+    dsn = env_dsn(_env)
+    if dsn is None:
         return [Check(FAIL, "База", "в .env нет ни DATABASE_URL, ни DB_HOST")]
-    dsn = url or build_dsn(_env("DB_USER", default=None), _env("DB_PASS", default=None), host,
-                           _env("DB_NAME", default=None))
     try:
         with psycopg.connect(dsn, connect_timeout=TIMEOUT_SEC, autocommit=True) as conn:
             missing = [t for t in TABLES if conn.execute("SELECT to_regclass(%s)", (t,)).fetchone() in (None, (None,))]

@@ -31,6 +31,8 @@ from telemirror.notify import BotNotifier
 logger = logging.getLogger("telemirror.alert")
 
 _PROJECT_UNIT = re.compile(r"^telemirror(?P<kind>-past|-task)?@(?P<key>[^.]+)\.service$")
+# One-shot jobs (no Restart=): a failure is that run's, nothing gave up restarting
+TIMER_JOBS = ("telemirror-backup.service", "telemirror-restart.service")
 
 
 def journal_tail(unit: str, lines: int = 15) -> str:
@@ -50,6 +52,8 @@ def _failed_state_message(unit: str) -> str:
     match = _PROJECT_UNIT.match(unit)
     if match and match["kind"] == "-task":  # one-shot: no restarts to give up on
         head = f"‼️ {unit}: инструмент закончил работу с ошибкой."
+    elif unit in TIMER_JOBS:
+        head = f"‼️ {unit} закончилась с ошибкой."
     else:
         head = f"🔴 {unit} остановилась после сбоев и сама больше не запустится."
     return f"{head}\n\nПоследние строки журнала:\n{journal_tail(unit)[-3000:]}"

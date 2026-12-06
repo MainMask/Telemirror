@@ -1,12 +1,14 @@
 """telemirror.backup: what the archive holds, how pg_dump gets the password, what is sent."""
 
 import io
+import os
 import zipfile
 from datetime import date
 
 import pytest
 
 from telemirror import backup
+from telemirror.misc.dsn import env_dsn
 from tests.conftest import run
 
 
@@ -47,9 +49,10 @@ def test_pg_dump_gets_the_whole_dsn_and_the_password_through_its_environment(mon
 
 def test_a_failed_pg_dump_raises_with_its_words(monkeypatch):
     monkeypatch.setattr(backup.subprocess, "run", lambda argv, env, **kw: type(
-        "R", (), {"returncode": 1, "stdout": b"", "stderr": b"connection refused"})())
-    with pytest.raises(RuntimeError, match="connection refused"):
+        "R", (), {"returncode": 1, "stdout": b"", "stderr": b"pg_dump: error: connection refused\n"})())
+    with pytest.raises(RuntimeError) as raised:
         backup.dump("postgres://tm:x@localhost/telemirror")
+    assert str(raised.value) == "pg_dump: error: connection refused"  # its own prefix, not doubled
 
 
 class _Notifier:
@@ -88,3 +91,61 @@ def test_without_a_database_it_says_so_and_too_big_it_is_told_not_sent(tmp_path,
     notifier = _Notifier()
     run(backup.run(notifier, str(tmp_path), date(2026, 12, 6)))
     assert notifier.documents == [] and "больше лимита Telegram" in notifier.texts[0]
+
+
+def test_a_file_dated_before_1980_goes_in_all_the_same(tmp_path):
+    _tree(tmp_path)
+    os.utime(tmp_path / "sessions" / "7999.jsession", (0, 0))
+    data, written, skipped = backup.build(str(tmp_path), None)
+    assert "sessions/7999.jsession" in zipfile.ZipFile(io.BytesIO(data)).namelist() and skipped == 0
+
+
+def test_without_database_url_or_db_host_it_says_so(monkeypatch):
+    env = {"USE_MEMORY_DB": False}
+    monkeypatch.setattr(backup, "_env", lambda key, default=None, cast=None: env.get(key, default))
+    with pytest.raises(RuntimeError, match="DATABASE_URL or DB_HOST"):
+        backup.database_dsn()
+
+
+def test_a_failed_dump_still_sends_the_rest_and_says_why(tmp_path, monkeypatch):
+    _tree(tmp_path)
+    monkeypatch.setattr(backup, "database_dsn", lambda: "postgres://tm:x@localhost/telemirror")
+
+    def fail(dsn):
+        raise RuntimeError("pg_dump: connection refused\nis the server running?")
+
+    monkeypatch.setattr(backup, "dump", fail)
+    notifier = _Notifier()
+    assert run(backup.run(notifier, str(tmp_path), date(2026, 12, 6))) is True
+    (_, data, caption), = notifier.documents
+    assert "database.sql" not in zipfile.ZipFile(io.BytesIO(data)).namelist()
+    assert "sessions/7999.jsession" in zipfile.ZipFile(io.BytesIO(data)).namelist()
+    assert "без базы (pg_dump: connection refused)" in caption
+
+
+@pytest.mark.parametrize("error, why", [
+    (backup.subprocess.TimeoutExpired(["pg_dump", "--dbname=host=db user=tm"], 300), "pg_dump: нет ответа за 300 с"),
+    (backup.psycopg.ProgrammingError('missing "=" after "not"'), 'missing "=" after "not"'),
+    (ValueError("Invalid truth value: maybe"), "Invalid truth value: maybe"),
+])
+def test_whatever_the_database_does_the_rest_is_sent(tmp_path, monkeypatch, error, why):
+    _tree(tmp_path)
+
+    def fail():
+        raise error
+
+    monkeypatch.setattr(backup, "database_dsn", fail)
+    notifier = _Notifier()
+    assert run(backup.run(notifier, str(tmp_path), date(2026, 12, 6))) is True
+    caption = notifier.documents[0][2]
+    assert f"без базы ({why})" in caption and "--dbname" not in caption
+
+
+def test_an_empty_db_host_is_the_local_socket():
+    env = {"DB_HOST": "", "DB_USER": "tm", "DB_PASS": "p", "DB_NAME": "telemirror"}
+    assert env_dsn(lambda key, default=None: env.get(key, default)) == "postgres://tm:p@/telemirror"
+    assert env_dsn(lambda key, default=None: default) is None
+
+
+def test_an_empty_database_url_is_libpqs_defaults():
+    assert env_dsn(lambda key, default=None: {"DATABASE_URL": ""}.get(key, default)) == ""

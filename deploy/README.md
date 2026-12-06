@@ -194,7 +194,8 @@ Every Sunday at 05:00 (`telemirror-backup.timer`, always on — not one of the
 panel's switches) every admin of the panel gets a ZIP through its bot: the
 database (`database.sql`, a `pg_dump`), `sessions/`, `projects/` and
 `.configs/`. Not in it: `.env` (the bot's token is not sent through the bot)
-and the sessions' locks. Nothing stays on the server's disk; past Telegram's
+and the sessions' locks. If `pg_dump` fails, the rest goes without `database.sql`
+and the caption says why. Nothing stays on the server's disk; past Telegram's
 50 MB the archive is not sent and the admins are told so. **The archive holds
 every account's key — keep it somewhere safe.**
 
@@ -206,12 +207,19 @@ journalctl -u telemirror-backup.service
 Restore (put `.env` back first if the server is new):
 
 ```bash
-systemctl stop 'telemirror@*.service' 'telemirror-past@*.service' telemirror-bot.service
+# A copy the telemirror user can read (one in /root it can't: the files wouldn't come back)
+ARCHIVE=/tmp/telemirror_backup.zip
+install -m 600 -o telemirror -g telemirror /path/to/telemirror_backup_YYYY-MM-DD.zip "$ARCHIVE"
+systemctl stop 'telemirror@*.service' 'telemirror-past@*.service' 'telemirror-task@*.service' telemirror-bot.service
 cd /opt/telemirror
-sudo -u telemirror unzip -o /path/to/telemirror_backup_YYYY-MM-DD.zip -x database.sql
-sudo -u postgres psql -c 'DROP DATABASE IF EXISTS telemirror' -c 'CREATE DATABASE telemirror OWNER telemirror'
-unzip -p /path/to/telemirror_backup_YYYY-MM-DD.zip database.sql \
-    | sudo -u postgres psql -d telemirror -v ON_ERROR_STOP=1 -c 'SET ROLE telemirror' -f -
+sudo -u telemirror unzip -o "$ARCHIVE" -x database.sql
+# An archive sent «без базы» has no database.sql: then the current database stays as it is.
+if unzip -l "$ARCHIVE" database.sql >/dev/null; then
+    sudo -u postgres psql -c 'DROP DATABASE IF EXISTS telemirror' -c 'CREATE DATABASE telemirror OWNER telemirror'
+    unzip -p "$ARCHIVE" database.sql \
+        | sudo -u postgres psql -d telemirror -v ON_ERROR_STOP=1 -c 'SET ROLE telemirror' -f -
+fi
+rm "$ARCHIVE"   # every account's key is in it
 systemctl start telemirror-bot.service telemirror-autostart.service
 ```
 

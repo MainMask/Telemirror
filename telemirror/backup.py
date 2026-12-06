@@ -19,10 +19,11 @@ import zipfile
 from datetime import date
 from typing import Optional
 
+import psycopg
 from decouple import AutoConfig
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
-from telemirror.misc.dsn import build_dsn
+from telemirror.misc.dsn import env_dsn
 from telemirror.misc.log_setup import setup_stdout_logger
 from telemirror.notify import BotNotifier
 from telemirror.projects import REPO_DIR
@@ -42,11 +43,10 @@ def database_dsn() -> Optional[str]:
     """The database as the mirror reaches it; None with USE_MEMORY_DB (nothing to dump)."""
     if _env("USE_MEMORY_DB", default=False, cast=bool):
         return None
-    url = _env("DATABASE_URL", default=None)
-    if url:
-        return url
-    return build_dsn(_env("DB_USER", default=None), _env("DB_PASS", default=None), _env("DB_HOST", default=""),
-                     _env("DB_NAME", default=None))
+    dsn = env_dsn(_env)
+    if dsn is None:
+        raise RuntimeError("no DATABASE_URL or DB_HOST in .env")
+    return dsn
 
 
 def dump(dsn: str) -> bytes:
@@ -60,7 +60,8 @@ def dump(dsn: str) -> bytes:
     result = subprocess.run(argv, env=env, capture_output=True,
                             timeout=DUMP_TIMEOUT_SEC, check=False)
     if result.returncode != 0:
-        raise RuntimeError(f"pg_dump: {result.stderr.decode(errors='replace').strip() or result.returncode}")
+        # pg_dump starts its own messages with «pg_dump: error:»
+        raise RuntimeError(result.stderr.decode(errors="replace").strip() or f"pg_dump exited {result.returncode}")
     return result.stdout
 
 
@@ -71,7 +72,8 @@ def build(root: str, database: Optional[bytes]) -> tuple[bytes, int, int]:
     for folder in FOLDERS:
         for directory, _, names in os.walk(os.path.join(root, folder)):
             paths += [os.path.relpath(os.path.join(directory, name), root) for name in names]
-    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+    # strict_timestamps=False: a file dated before 1980 (ZIP's epoch) goes in as 1980, not a crash
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED, strict_timestamps=False) as archive:
         if database is not None:
             archive.writestr(DUMP_NAME, database)
             written += 1
@@ -92,11 +94,22 @@ def _mb(size: int) -> str:
 
 async def run(notifier: BotNotifier, root: str, today: date) -> bool:
     """Built and sent (or, too big, told); False if no admin got anything."""
-    dsn = database_dsn()
-    database = await asyncio.to_thread(dump, dsn) if dsn else None
+    # A failed dump doesn't cost the week's sessions and projects: they go without it, the caption says why.
+    database, why = None, "USE_MEMORY_DB"
+    try:
+        dsn = database_dsn()
+        if dsn is not None:  # "": DATABASE_URL set but empty, libpq's defaults
+            database = await asyncio.to_thread(dump, dsn)
+    except subprocess.TimeoutExpired:  # its own text is the whole command line
+        logger.error("the database is not in the backup: pg_dump timed out")
+        why = f"pg_dump: нет ответа за {DUMP_TIMEOUT_SEC} с"
+    # ValueError: a bad USE_MEMORY_DB; psycopg.Error: a DSN libpq can't parse
+    except (RuntimeError, OSError, ValueError, psycopg.Error) as e:
+        logger.error("the database is not in the backup: %s", e)
+        why = (str(e).strip().splitlines() or [type(e).__name__])[0]
     data, written, skipped = await asyncio.to_thread(build, root, database)
     note = (f" · не прочитано: {skipped}" if skipped else "") + ("" if database is not None else
-                                                                  " · без базы (USE_MEMORY_DB)")
+                                                                  f" · без базы ({why})")
     if len(data) > TELEGRAM_UPLOAD_LIMIT:
         return await notifier.send(f"⚠️ Бэкап {_mb(len(data))} больше лимита Telegram {_mb(TELEGRAM_UPLOAD_LIMIT)} "
                                    f"— не отправлен. Файлов: {written}{note}.")

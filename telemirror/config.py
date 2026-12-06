@@ -21,7 +21,7 @@ from telemirror.messagefilters import (
 )
 from telemirror import messagefilters
 from telemirror.directions import DirectionConfig, PastModeConfig
-from telemirror.misc.dsn import build_dsn
+from telemirror.misc.dsn import env_dsn
 from telemirror.misc.jsession import load_jsession
 from telemirror.projects import REPO_DIR, ProjectError, load_project
 
@@ -206,23 +206,14 @@ else:
 USE_MEMORY_DB: bool = config("USE_MEMORY_DB", default=False, cast=bool)
 
 # postgres: a connection string, or the credentials it is built from
-DB_URL: Optional[str] = config("DATABASE_URL", default=None)
-DB_NAME: Optional[str] = config("DB_NAME", default=None)
-DB_USER: Optional[str] = config("DB_USER", default=None)
-DB_PASS: Optional[str] = config("DB_PASS", default=None)
-DB_HOST: Optional[str] = config("DB_HOST", default=None)
+DB_URL: Optional[str] = None if USE_MEMORY_DB else env_dsn(config)
 
-if not USE_MEMORY_DB and DB_URL is None and DB_HOST is None:
+if not USE_MEMORY_DB and DB_URL is None:
     raise Exception(
         "The database configuration is incorrect. "
         "Please provide valid DATABASE_URL (or DB_HOST, DB_NAME, DB_USER, DB_PASS) "
         "or set USE_MEMORY_DB to True to use in-memory database."
     )
-
-if USE_MEMORY_DB:
-    DB_URL = None
-elif DB_URL is None:
-    DB_URL = build_dsn(DB_USER, DB_PASS, cast(str, DB_HOST), DB_NAME)
 
 LOG_LEVEL: str = config("LOG_LEVEL", default="INFO").upper()
 

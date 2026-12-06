@@ -36,6 +36,14 @@ def test_a_failed_task_is_not_said_to_have_given_up_restarting(monkeypatch):
     assert "закончил работу с ошибкой" in msg and "больше не запустится" not in msg and "trace" in msg
 
 
+def test_a_failed_timer_job_is_not_said_to_have_given_up(monkeypatch):
+    """The backup and the nightly restart are one-shot too: nothing gave up restarting."""
+    monkeypatch.setattr(alert, "journal_tail", lambda unit, lines=15: "trace")
+    for unit in alert.TIMER_JOBS:
+        msg = alert._failed_state_message(unit)
+        assert "закончилась с ошибкой" in msg and "больше не запустится" not in msg, unit
+
+
 def test_without_the_bot_there_is_nobody_to_alert(monkeypatch):
     def _no_network(*a, **k):
         raise AssertionError("must not send without BOT_TOKEN")
