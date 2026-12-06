@@ -45,9 +45,10 @@ UNITS = (
     "telemirror-alert@.service", "telemirror-autostart.service", "telemirror-restart.service",
     "telemirror-restart.timer",
     "telemirror-health.service", "telemirror-health.timer", "telemirror-report.service",
-    "telemirror-report.timer", "telemirror-panel.service",
+    "telemirror-report.timer", "telemirror-backup.service", "telemirror-backup.timer", "telemirror-panel.service",
 )
 TIMERS = ("telemirror-health.timer", "telemirror-restart.timer", "telemirror-report.timer")
+BACKUP_TIMER = "telemirror-backup.timer"  # always on: not one of the panel's switches
 PANEL_UNIT = "telemirror-panel.service"
 TABLES = ("binding_id", "past_mode_checkpoint", "past_mode_drip", "broadcast_sync", "post_fingerprint")
 SYSTEMD_DIR = Path("/etc/systemd/system")
@@ -174,6 +175,10 @@ def check_timers() -> List[Check]:
             out.append(Check(OK, timer, "включён"))
         else:
             out.append(Check(OFF, timer, "выключен (включается в ⚙️ Настройки)"))
+    if _show(BACKUP_TIMER, "ActiveState").get("ActiveState") == "active":
+        out.append(Check(OK, BACKUP_TIMER, "включён: бэкап по воскресеньям"))
+    else:
+        out.append(Check(FAIL, BACKUP_TIMER, f"выключен — бэкапа не будет: systemctl enable --now {BACKUP_TIMER}"))
     return out
 
 

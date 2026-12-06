@@ -20,7 +20,9 @@ from telemirror.projects import ProjectError, load_project
 logger = logging.getLogger("telemirror.notify")
 
 SEND_TIMEOUT = 20
+DOCUMENT_TIMEOUT = 600  # a backup of up to 50 MB, uploaded to each admin in turn
 MAX_TEXT = 4096
+MAX_CAPTION = 1024
 UNIT_KINDS = ("live", "past", "task")  # Project.units order: the panel's NavCB(s="unit", i=…)
 BUTTON = "📊 Статус и журнал"  # bot.registry.TITLES["notice"]
 RETRY_ALL = "♻️ Повторить все"  # bot.registry: the fail_all button
@@ -131,6 +133,27 @@ class BotNotifier:
                         logger.info("notice to %s not sent: %s", admin, e)
         except Exception as e:  # noqa: BLE001 - a notice never breaks its caller
             logger.info("notice not sent: %s", e)
+        return delivered
+
+    async def send_document(self, filename: str, data: bytes, caption: str) -> bool:
+        """A file to every admin (``telemirror.backup``), as ``send``: True if at least one got it."""
+        delivered = False
+        timeout = aiohttp.ClientTimeout(total=DOCUMENT_TIMEOUT)
+        url = f"https://api.telegram.org/bot{self._token}/sendDocument"
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                for admin in self._admins:
+                    form = aiohttp.FormData()
+                    form.add_field("chat_id", str(admin))
+                    form.add_field("caption", cut(self.text(caption), MAX_CAPTION))
+                    form.add_field("document", data, filename=filename, content_type="application/zip")
+                    try:
+                        async with session.post(url, data=form) as response:
+                            delivered |= bool((await response.json(content_type=None)).get("ok"))
+                    except Exception as e:  # noqa: BLE001 - try the other admins
+                        logger.info("document to %s not sent: %s", admin, e)
+        except Exception as e:  # noqa: BLE001 - a notice never breaks its caller
+            logger.info("document not sent: %s", e)
         return delivered
 
     def send_sync(self, body: str, markup: Optional[dict] = None) -> bool:

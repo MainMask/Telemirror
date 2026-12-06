@@ -1,0 +1,116 @@
+"""The weekly backup to the panel's admins (as Teleharvester's): the database (pg_dump), the
+sessions, the projects (their configs, state) and .configs/ — one ZIP built in memory and sent
+through the panel's bot to every admin as a document: nothing is kept on the server's disk, the
+chat holds the copies. Not in it: .env (the secrets, known to the owner; the bot's token is not
+sent through the bot) and the sessions' locks. Past Telegram's upload limit the archive is not
+sent: the admins are told so. Weekly, not daily: each archive holds every account's key — the
+fewer copies in the chats, the fewer to leak. Run by ``telemirror-backup.timer`` (Sundays, 05:00).
+
+    python -m telemirror.backup
+"""
+
+import asyncio
+import io
+import logging
+import os
+import subprocess
+import sys
+import zipfile
+from datetime import date
+from typing import Optional
+
+from decouple import AutoConfig
+from psycopg.conninfo import conninfo_to_dict
+
+from telemirror.misc.dsn import build_dsn
+from telemirror.misc.log_setup import setup_stdout_logger
+from telemirror.notify import BotNotifier
+from telemirror.projects import REPO_DIR
+
+logger = logging.getLogger("telemirror.backup")
+
+FOLDERS = ("projects", "sessions", ".configs")
+LEFT_OUT = (".lock",)  # a session's lock (telemirror.misc.session_lock): restored, it would mean nothing
+DUMP_NAME = "database.sql"
+TELEGRAM_UPLOAD_LIMIT = 50 * 1024 * 1024  # the Bot API's sendDocument
+DUMP_TIMEOUT_SEC = 300
+# pg_dump reads these from the environment: the password never shows in the process list
+_PG_ENV = {"host": "PGHOST", "port": "PGPORT", "user": "PGUSER", "password": "PGPASSWORD", "dbname": "PGDATABASE"}
+
+_env = AutoConfig(search_path=str(REPO_DIR))
+
+
+def database_dsn() -> Optional[str]:
+    """The database as the mirror reaches it; None with USE_MEMORY_DB (nothing to dump)."""
+    if _env("USE_MEMORY_DB", default=False, cast=bool):
+        return None
+    url = _env("DATABASE_URL", default=None)
+    if url:
+        return url
+    return build_dsn(_env("DB_USER", default=None), _env("DB_PASS", default=None), _env("DB_HOST", default=""),
+                     _env("DB_NAME", default=None))
+
+
+def dump(dsn: str) -> bytes:
+    """pg_dump of the database as plain SQL (restored with psql); raises what pg_dump says."""
+    env = {**os.environ, **{_PG_ENV[k]: str(v) for k, v in conninfo_to_dict(dsn).items() if k in _PG_ENV and v}}
+    result = subprocess.run(["pg_dump", "--no-owner", "--no-privileges"], env=env, capture_output=True,
+                            timeout=DUMP_TIMEOUT_SEC, check=False)
+    if result.returncode != 0:
+        raise RuntimeError(f"pg_dump: {result.stderr.decode(errors='replace').strip() or result.returncode}")
+    return result.stdout
+
+
+def build(root: str, database: Optional[bytes]) -> tuple[bytes, int, int]:
+    """(the ZIP of `root`'s FOLDERS and the dump, files in it, files that could not be read)."""
+    buffer, written, skipped = io.BytesIO(), 0, 0
+    paths = []
+    for folder in FOLDERS:
+        for directory, _, names in os.walk(os.path.join(root, folder)):
+            paths += [os.path.relpath(os.path.join(directory, name), root) for name in names]
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        if database is not None:
+            archive.writestr(DUMP_NAME, database)
+            written += 1
+        for name in sorted(paths):
+            if name.endswith(LEFT_OUT):
+                continue
+            try:
+                archive.write(os.path.join(root, name), name)
+                written += 1
+            except OSError:  # removed meanwhile, unreadable
+                skipped += 1
+    return buffer.getvalue(), written, skipped
+
+
+def _mb(size: int) -> str:
+    return f"{size / 1024 / 1024:.1f} МБ"
+
+
+async def run(notifier: BotNotifier, root: str, today: date) -> bool:
+    """Built and sent (or, too big, told); False if no admin got anything."""
+    dsn = database_dsn()
+    database = await asyncio.to_thread(dump, dsn) if dsn else None
+    data, written, skipped = await asyncio.to_thread(build, root, database)
+    note = (f" · не прочитано: {skipped}" if skipped else "") + ("" if database is not None else
+                                                                  " · без базы (USE_MEMORY_DB)")
+    if len(data) > TELEGRAM_UPLOAD_LIMIT:
+        return await notifier.send(f"⚠️ Бэкап {_mb(len(data))} больше лимита Telegram {_mb(TELEGRAM_UPLOAD_LIMIT)} "
+                                   f"— не отправлен. Файлов: {written}{note}.")
+    return await notifier.send_document(
+        f"telemirror_backup_{today:%Y-%m-%d}.zip", data,
+        f"💾 Бэкап за {today:%d.%m.%Y}: {_mb(len(data))}, файлов {written}{note}. Сессии внутри — храните архив "
+        "в надёжном месте. Восстановление: deploy/README.md → Backups.")
+
+
+def main() -> None:
+    setup_stdout_logger("telemirror", "INFO")
+    notifier = BotNotifier.from_env()
+    if notifier is None:
+        logger.error("PANEL_BOT_TOKEN / PANEL_ADMIN_IDS not set: nobody to send the backup to")
+        sys.exit(1)
+    sys.exit(0 if asyncio.run(run(notifier, str(REPO_DIR), date.today())) else 1)
+
+
+if __name__ == "__main__":
+    main()

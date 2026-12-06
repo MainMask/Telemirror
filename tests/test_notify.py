@@ -90,6 +90,41 @@ def test_send_never_raises(monkeypatch):
 
     monkeypatch.setattr(notify.aiohttp, "ClientSession", Broken)
     assert run(BotNotifier("1:x", [111]).send("hi")) is False
+    assert run(BotNotifier("1:x", [111]).send_document("b.zip", b"PK", "hi")) is False
+
+
+def test_send_document_reaches_every_admin(monkeypatch):
+    posts = []
+
+    class Response:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def json(self, content_type=None):
+            return {"ok": True}
+
+    class Session:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        def post(self, url, data):
+            posts.append((url, {field[0]["name"]: field[2] for field in data._fields}))
+            return Response()
+
+    monkeypatch.setattr(notify.aiohttp, "ClientSession", Session)
+    assert run(BotNotifier("1:x", [111, 222]).send_document("b.zip", b"PK", "💾 caption")) is True
+    assert [url for url, _ in posts] == ["https://api.telegram.org/bot1:x/sendDocument"] * 2
+    assert [fields["chat_id"] for _, fields in posts] == ["111", "222"]
+    assert posts[0][1]["document"] == b"PK" and posts[0][1]["caption"] == "💾 caption"
 
 
 def test_cut_counts_utf16_units():

@@ -19,6 +19,8 @@ UNITS=(
     telemirror-health.timer
     telemirror-report.service
     telemirror-report.timer
+    telemirror-backup.service
+    telemirror-backup.timer
     telemirror-panel.service
 )
 TIMERS=(telemirror-health.timer telemirror-restart.timer telemirror-report.timer)
@@ -108,6 +110,9 @@ echo
 echo "== 7/7 daemon-reload + boot list =="
 systemctl daemon-reload
 systemctl enable telemirror-autostart.service
+# The backup: always on, not one of the panel's switches (as Teleharvester's)
+systemctl enable --now telemirror-backup.timer
+echo "  telemirror-backup.timer enabled and started"
 # Only the timers now: the mirrors on the list start once the panel or a reboot starts them.
 for timer in "${TIMERS[@]}"; do
     if grep -qxF "$timer" "$AUTOSTART" 2>/dev/null; then
