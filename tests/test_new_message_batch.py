@@ -302,3 +302,43 @@ def test_flood_mid_fanout_persists_already_sent_targets(monkeypatch, exc):
 
     tracked = run(db.get_messages(msg.id, SOURCE))
     assert {m.mirror_channel for m in tracked} == {TARGETS[0]}
+
+
+def test_before_send_is_asked_only_by_a_post_about_to_go_and_can_put_it_off(monkeypatch):
+    """A drip's turn on the account (``telemirror.past``): asked past the skips
+    and filters only — a post filtered out or copied already isn't held up —
+    and its ``SendLater`` ends the fan-out, nothing sent, out to the drip (not
+    taken for a failure and swallowed: the drip would go on past the post)."""
+    from telemirror.messagefilters.base import FilterAction, FilterResult
+
+    class Discard:
+        restricted_content_allowed = False
+
+        async def process(self, entity, event_type):
+            return FilterResult(FilterAction.DISCARD, entity)
+
+    db = run(InMemoryDatabase())
+    asked, sent = [], []
+
+    async def before_send():
+        asked.append(True)
+        raise mirroring.SendLater
+
+    async def fake_send_message(client, entity, message, **kw):
+        sent.append(entity)
+        return types.Message(id=555, peer_id=types.PeerChannel(1), message="x")
+
+    monkeypatch.setattr(mirroring, "send_message", fake_send_message)
+    filtered = DirectionConfig(disable_delete=False, disable_edit=False, filters=Discard())
+    proc = EventProcessor(chat_mapping={SOURCE: {TARGETS[0]: [filtered], TARGETS[1]: [_cfg()]}},
+                          database=db, client=object(), logger=logging.getLogger("test"),
+                          before_send=before_send)
+    run(db.insert_batch([MirrorMessage(1, SOURCE, 900, TARGETS[1])]))  # copied there already
+    run(proc.new_message(SOURCE, make_message("hello", channel_id=1000), "https://t.me/c/1000/1"))
+    assert asked == [] and sent == []
+
+    second = make_message("hello", channel_id=1000)
+    second.id = 2
+    with pytest.raises(mirroring.SendLater):
+        run(proc.new_message(SOURCE, second, "https://t.me/c/1000/2"))
+    assert asked == [True] and sent == []

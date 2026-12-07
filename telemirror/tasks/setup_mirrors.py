@@ -75,7 +75,8 @@ def show_menu() -> str:
 
 _DE_SKLAD_VARIANTS = ("DÈ SKLAD", "DÉ SKLAD", "DE SKLAD")
 
-_CITADEL_SUFFIX = "⚜️ Цитадель"
+_BRAND = "Polyrate"
+_BRAND_SUFFIX = f"🍀 {_BRAND}"
 _PIRATE_FLAG = "🏴‍☠️"
 
 # A "🏴‍☠️ DÈ SKLAD" trailer at the end of the title (the flag and spacing are optional).
@@ -90,13 +91,13 @@ def has_de_sklad(title: str) -> bool:
     return any(v in title for v in _DE_SKLAD_VARIANTS)
 
 
-def to_citadel(title: str) -> str:
+def to_polyrate(title: str) -> str:
     """Donor title → recipient title.
 
-    Strips a "🏴‍☠️ DÈ SKLAD" trailer and appends "⚜️ Цитадель". Titles with no
+    Strips a "🏴‍☠️ DÈ SKLAD" trailer and appends "🍀 Polyrate". Titles with no
     trailer (e.g. "Activity | …") simply get the suffix appended.
     """
-    return f"{_DONOR_TRAILER_RE.sub('', title).rstrip()} {_CITADEL_SUFFIX}"
+    return f"{_DONOR_TRAILER_RE.sub('', title).rstrip()} {_BRAND_SUFFIX}"
 
 
 _EMOJI_RE = re.compile(
@@ -106,19 +107,19 @@ _EMOJI_RE = re.compile(
 
 def name_key(title: str) -> str:
     """Strip brand keyword and emoji, return just the name part for fuzzy matching."""
-    for v in (*_DE_SKLAD_VARIANTS, "Цитадель"):
+    for v in (*_DE_SKLAD_VARIANTS, _BRAND):
         if v in title:
             title = title.replace(v, "")
             break
     return _EMOJI_RE.sub("", title).strip()
 
 
-# ── Donor classification: live (past + live) vs courses (past_mode only) ──────
+# ── Donor classification: live vs courses ─────────────────────────────────────
 #
-# Names are exactly as they appear in the owner's dialogs. Live donors stay in
-# .configs/mirror.config.yml; courses go to a separate citadel_courses.config.yml,
-# which only telemirror.past reads. Anything found matching "DE SKLAD" but not in
-# either list is printed by the script and left untouched.
+# Names are exactly as they appear in the owner's dialogs. Both go to
+# .configs/mirror.config.yml (live + past_mode); the split only labels the
+# summary. Anything found matching "DE SKLAD" but not in either list is printed
+# by the script and left untouched.
 
 _LIVE_DONOR_TITLES = [
     "СЛЕЗЫ САТОШИ 🏴‍☠️ DÈ SKLAD",
@@ -171,10 +172,11 @@ assert _LIVE_KEYS.isdisjoint(_COURSE_KEYS), (
 def classify_donor(title: str) -> str:
     """"live" / "course" / "unknown" by the lists above (matched via name_key).
 
-    An already-created "⚜️ Цитадель" recipient is never a donor: its name_key
-    matches the donor's, so exclude by the brand in the title instead.
+    An already-created "🍀 Polyrate" recipient is never a donor: its name_key
+    matches the donor's, so exclude by the brand in the title instead — the
+    brand alone, a recipient renamed without the 🍀 included (no donor has it).
     """
-    if "Цитадель" in title:
+    if _BRAND in title:
         return "unknown"
     key = name_key(title).casefold()
     if key in _LIVE_KEYS:
@@ -206,7 +208,7 @@ def find_recipient(expected: str, recipients: dict, kind: Optional[str] = None):
 
 def _pair_status(donor, recipients) -> tuple:
     """``(expected title, recipient or None, ok, note for a missing one)``."""
-    expected = to_citadel(donor.title)
+    expected = to_polyrate(donor.title)
     dtype = entity_type(donor.entity)
     rec = find_recipient(expected, recipients, dtype) or find_recipient(expected, recipients)
     if rec and entity_type(rec.entity) == dtype:
@@ -247,11 +249,11 @@ def report_unmatched(dialogs) -> None:
 
 
 def build_recipient_index(dialogs) -> dict:
-    """title → every "Цитадель"-named dialog with it (a channel and a
+    """title → every "🍀 Polyrate"-named dialog with it (a channel and a
     supergroup may share one: ``find_recipient`` picks by type)."""
     index: dict = defaultdict(list)
     for d in dialogs:
-        if "Цитадель" in (d.title or ""):
+        if _BRAND_SUFFIX in (d.title or ""):
             index[d.title].append(d)
     return dict(index)
 
@@ -319,7 +321,7 @@ async def step_create_pairs(client):
 
     print(f"\nCreating {len(missing)} recipient(s)...")
     for donor in missing:
-        new_title = to_citadel(donor.title)
+        new_title = to_polyrate(donor.title)
         e = donor.entity
         is_broadcast = getattr(e, "broadcast", False)
         is_megagroup = getattr(e, "megagroup", False)
@@ -369,7 +371,7 @@ async def step_configure(client):
         return topic_cache[eid]
 
     for donor in donors:
-        expected = to_citadel(donor.title)
+        expected = to_polyrate(donor.title)
         recipient = find_recipient(expected, recipients, entity_type(donor.entity))
         if not recipient:
             print(f"SKIP '{donor.title}': recipient '{expected}' not found")
@@ -470,7 +472,7 @@ async def step_verify(client):
 
     report_unmatched(dialogs)
 
-    # Look for duplicate "Цитадель"-named dialogs
+    # Look for duplicate "Polyrate"-named dialogs
     print("\n--- Dupes ---\n")
     known_ids: set[int] = set()
     for d in load_all_directions():
@@ -481,9 +483,9 @@ async def step_verify(client):
     for dlg in dialogs:
         title = dlg.title or ""
         key = name_key(title)
-        # an empty key = the title is exactly "Цитадель" (the brand cut out
+        # an empty key = the title is exactly "🍀 Polyrate" (the brand cut out
         # entirely): such channels would collapse into one false group
-        if key and "Цитадель" in title and not title.startswith("[DUPLICATE]"):
+        if key and _BRAND_SUFFIX in title and not title.startswith("[DUPLICATE]"):
             groups[key].append(dlg)
 
     extras = []
@@ -618,50 +620,12 @@ def write_directions(
     return backup
 
 
-COURSES_CONFIG_PATH = CONFIG_PATH.parent / "citadel_courses.config.yml"
-
-
 def load_all_directions() -> list:
-    """Reads `directions` from CONFIG_PATH plus COURSES_CONFIG_PATH (if it
-    exists), concatenated."""
-    directions: list = []
-    for path in (CONFIG_PATH, COURSES_CONFIG_PATH):
-        if path.exists():
-            with open(path, encoding="utf-8") as f:
-                cfg = yaml.safe_load(f) or {}
-            directions += cfg.get("directions", [])
-    return directions
-
-
-def write_courses_config(course_dirs: list) -> Path | None:
-    """Writes citadel_courses.config.yml: the global block from mirror.config.yml
-    (without broadcast_*) + the course directions. Only telemirror.past reads this file."""
+    """Reads `directions` from CONFIG_PATH (empty if it doesn't exist)."""
+    if not CONFIG_PATH.exists():
+        return []
     with open(CONFIG_PATH, encoding="utf-8") as f:
-        main_cfg = yaml.safe_load(f) or {}
-    carry = {
-        k: main_cfg[k]
-        for k in ("disable_edit", "disable_delete", "fallback_link_url", "filters")
-        if k in main_cfg
-    }
-    carry["directions"] = course_dirs
-
-    backup: Path | None = None
-    if COURSES_CONFIG_PATH.exists():
-        backup = COURSES_CONFIG_PATH.with_suffix(COURSES_CONFIG_PATH.suffix + ".bak")
-        backup.write_text(
-            COURSES_CONFIG_PATH.read_text(encoding="utf-8"), encoding="utf-8"
-        )
-
-    header = (
-        "# Generated by telemirror.tasks.setup_mirrors — «⚜️ Цитадель» courses.\n"
-        "# Not a live mirror's config: the «Курсы» project replays it through history\n"
-        "# (⏪ Старые посты in the panel, telemirror-past@crs.service).\n\n"
-    )
-    body = yaml.safe_dump(
-        carry, allow_unicode=True, default_flow_style=False, sort_keys=False
-    )
-    COURSES_CONFIG_PATH.write_text(header + body, encoding="utf-8")
-    return backup
+        return (yaml.safe_load(f) or {}).get("directions", [])
 
 
 async def step_build_config(client):
@@ -677,7 +641,7 @@ async def step_build_config(client):
 
     for donor in donors:
         e = donor.entity
-        expected = to_citadel(donor.title)
+        expected = to_polyrate(donor.title)
         rec = find_recipient(expected, recipients, entity_type(donor.entity))
         kind = classify_donor(donor.title)
         bucket = live_dirs if kind == "live" else course_dirs
@@ -726,18 +690,13 @@ async def step_build_config(client):
 
     report_unmatched(dialogs)
 
-    # Live — appended to the main config (comments and existing directions kept intact).
-    live_backup = write_directions(CONFIG_PATH, live_dirs, merge=True)
-    if live_backup:
-        print(f"\nLive: appended to {CONFIG_PATH} (backup: {live_backup})")
+    # Live and courses alike — appended to the main config (comments and
+    # existing directions kept intact).
+    backup = write_directions(CONFIG_PATH, live_dirs + course_dirs, merge=True)
+    if backup:
+        print(f"\nAppended to {CONFIG_PATH} (backup: {backup})")
     else:
-        print(f"\nLive: no new directions, {CONFIG_PATH} untouched")
-
-    # Courses — a separate file, read only by telemirror.past.
-    if course_dirs:
-        courses_backup = write_courses_config(course_dirs)
-        note = f" (backup: {courses_backup})" if courses_backup else ""
-        print(f"Courses: {len(course_dirs)} direction(s) → {COURSES_CONFIG_PATH}{note}")
+        print(f"\nNo new directions, {CONFIG_PATH} untouched")
 
     for label, dirs in (("live", live_dirs), ("courses", course_dirs)):
         ch = sum(1 for d in dirs if "#" not in str(d["from"][0]))
@@ -789,7 +748,7 @@ async def step_final_verify(client):
         from_e  = await get_entity(from_id)
         if classify_donor(from_e.title or "") == "unknown":
             continue  # a direction from another batch — not our concern
-        expected = to_citadel(from_e.title)
+        expected = to_polyrate(from_e.title)
         for to_raw in direction["to"]:
             to_id = _parse_chat_topic(to_raw)[0]
             to_e  = await get_entity(to_id)

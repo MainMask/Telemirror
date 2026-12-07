@@ -363,7 +363,7 @@ def test_new_project_name_icon_account(env):
     assert env.data(created)["directions"] == []
     assert "✅ Проект 🚀 Новости создан" in env.last_text()
     assert "🔀 Направления → ➕ Добавить" in env.last_text()
-    assert "работают по очереди" in env.last_text()  # it shares the session with «Зеркало»
+    assert "работают вместе" in env.last_text()  # it shares the session with «Зеркало»
 
 
 def test_new_project_cancel_returns_to_the_list(env):
@@ -436,32 +436,36 @@ def test_starting_an_empty_project_is_refused(env):
     assert not any(c[2] in ("start", "enable") for c in env.fake.calls if c[0] == "systemctl" and len(c) > 2)
 
 
-def test_a_mirror_on_a_shared_session_asks_then_replaces_the_other(env):
+def test_a_mirror_on_a_shared_session_asks_then_joins_the_other(env):
+    """Mirrors on one session run together (one process — telemirror.live):
+    the running one is restarted to mirror the new one too, not turned off."""
     other = projects.create_project("Курсы", "🎓", SESSION)
     other.config_path.write_text(LIVE_YAML, encoding="utf-8")
+    projects.set_autostart(env.live.live_unit, True)
     _open_card(env, other)
     env.press("▶️ Запустить")
-    assert "🪞 Зеркало · зеркало" in env.last_text() and "будет выключено" in env.last_text()
+    assert "🪞 Зеркало · зеркало" in env.last_text() and "перезапустятся" in env.last_text()
     env.press("✅ Да")
-    # a mirror replaces the other for good: no resume, and not on the next boot either
-    assert ["systemctl", "--no-block", "stop", env.live.live_unit] in env.fake.calls
+    assert ["systemctl", "--no-block", "stop", env.live.live_unit] not in env.fake.calls
     assert ["systemctl", "--no-block", "start", other.live_unit] in env.fake.calls
-    assert projects.autostart_units() == [other.live_unit]  # on boot too, the replaced one not
+    assert ["systemctl", "--no-block", "restart", env.live.live_unit] in env.fake.calls
+    assert sorted(projects.autostart_units()) == sorted([env.live.live_unit, other.live_unit])
     assert turns.load() == []
 
 
-def test_a_restart_on_a_busy_session_turns_the_other_mirror_off(env):
+def test_a_restart_on_a_shared_session_restarts_the_other_mirror_too(env):
     """👤 Аккаунт moved the project onto a session another running mirror holds:
-    🔁 must hand the session over (as ▶️ does), not crash-loop on its lock."""
+    🔁 restarts that one too — the session's one process then mirrors both."""
     other = projects.create_project("Курсы", "🎓", SESSION)
     other.config_path.write_text(LIVE_YAML, encoding="utf-8")
     env.fake.states[other.live_unit] = "active"
     _open_card(env)
     env.press("🔁 Перезапустить")
-    assert "🎓 Курсы · зеркало" in env.last_text() and "будет выключено" in env.last_text()
+    assert "🎓 Курсы · зеркало" in env.last_text() and "перезапустятся" in env.last_text()
     env.press("✅ Да")
-    assert ["systemctl", "--no-block", "stop", other.live_unit] in env.fake.calls
+    assert ["systemctl", "--no-block", "stop", other.live_unit] not in env.fake.calls
     assert ["systemctl", "--no-block", "restart", env.live.live_unit] in env.fake.calls
+    assert ["systemctl", "--no-block", "restart", other.live_unit] in env.fake.calls
 
 
 def test_a_restart_alone_on_its_session_just_restarts(env):
@@ -470,7 +474,8 @@ def test_a_restart_alone_on_its_session_just_restarts(env):
     assert "будет выключено" not in env.last_text()
     env.press("✅ Да")
     controls = [c for c in env.fake.calls if c[:2] == ["systemctl", "--no-block"]]
-    assert controls == [["systemctl", "--no-block", "restart", env.live.live_unit]]
+    assert controls == [["systemctl", "--no-block", "reset-failed", env.live.live_unit],
+                        ["systemctl", "--no-block", "restart", env.live.live_unit]]
 
 
 def test_a_project_without_its_config_file_is_not_started(env):

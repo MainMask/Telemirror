@@ -143,6 +143,7 @@ directions:
 ```
 
 - One post every `M*60/N` seconds per project (not per pair): the pairs take turns. An album counts once; posts already copied or filtered out cost nothing.
+- Projects on one account (one process) share it: the account posts no faster than the fastest of their paces, each project no faster than its own.
 - The pass ends at the newest post seen at its start. A restart resumes from the checkpoint and waits out the rest of the interval.
 - A finished pair isn't copied again on later starts unless the history choice changes or its target is cleared by `clear_channels`.
 - Progress goes to the journal (the last line is shown in ⏪ Старые посты); admins are told when a pair gives up, a post is skipped, and when it's done.
@@ -158,11 +159,11 @@ Run as `TELEMIRROR_PROJECT=<key> python -m telemirror.tasks.<task>` or from the 
 | `restrict_saving` | Turns on "Restrict Saving Content" in every target, live and course. |
 | `anonymize_groups` | In every supergroup where the account is admin: "Remain Anonymous", then "Hide Members" where allowed. |
 | `clear_channels` | Deletes all messages in the targets and resets their replay checkpoints, bindings and broadcast state, so the next start copies everything again. |
-| `setup_mirrors` | CLI-only wizard for the "⚜️ Цитадель" set: finds the sources, creates target channels/topics with avatars, appends directions to the config (backup in `*.bak`; courses go to `.configs/citadel_courses.config.yml`). Safe to rerun after a FloodWait. |
+| `setup_mirrors` | CLI-only wizard for the "🍀 Polyrate" set: finds the sources, creates target channels/topics with avatars, appends directions to the config (backup in `*.bak`). Safe to rerun after a FloodWait. |
 
 ## Projects and the control panel (`bot/`)
 
-A **project** is an independent mirror: `projects/<key>/project.yml` names its session, mirror config, icon and health port. Each has systemd units `telemirror@<key>` (mirror), `telemirror-past@<key>` (replay) and `telemirror-task@<key>` (tasks). Projects on one session run in turn.
+A **project** is an independent mirror: `projects/<key>/project.yml` names its session, mirror config, icon and health port. Each has systemd units `telemirror@<key>` (mirror), `telemirror-past@<key>` (replay) and `telemirror-task@<key>` (tasks). The mirrors of projects on one session run together, in one process; a replay or a task pauses them. That process mirrors the projects turned on in the panel (`projects/autostart.list`) — start mirrors with ▶️ there, not `systemctl start`; one (source, target) pair belongs to one project per session (the panel refuses a second).
 
 The panel is a separate Bot API bot (aiogram 3, Russian UI) that manages projects from Telegram instead of SSH: `python -m bot` / `telemirror-bot.service`. It drives `systemctl` / `journalctl`, so it needs the [`deploy/`](deploy/README.md) setup.
 

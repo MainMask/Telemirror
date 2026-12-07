@@ -1,9 +1,11 @@
-"""Projects on one session file run in turn: one process per session (two
-would split the updates and risk AUTH_KEY_DUPLICATED — see
-``telemirror.misc.session_lock``). Starting a unit stops whatever else holds
-that session; the live mirrors stopped so are brought back once that unit is
-over (the watcher calls ``due``). Kept in ``projects/.resume.json`` so a panel
-restart doesn't strand a paused mirror."""
+"""One process per session file (two would split the updates and risk
+AUTH_KEY_DUPLICATED — see ``telemirror.misc.session_lock``). The live mirrors
+of the projects on one session run together, in one process
+(``telemirror.live``): starting or stopping one restarts the others, so it
+picks up the change. A history replay or a task has the session to itself:
+starting one stops whatever else holds that session; the live mirrors stopped
+so are brought back once that unit is over (the watcher calls ``due``). Kept
+in ``projects/.resume.json`` so a panel restart doesn't strand a paused mirror."""
 
 import asyncio
 import json
@@ -40,29 +42,27 @@ def _save(entries: list) -> None:
 
 
 async def start(sysd: Systemd, runtime: Runtime, project: Project, unit: str, restart: bool = False) -> list:
-    """Start ``unit`` of ``project``: first stop every other unit on its session
-    (returned as [(project, unit)]). For a replay / a task the live mirrors
-    among them are paused and come back after it (``due``); a mirror replaces
-    them for good (disabled: a mirror runs until it's turned off, and two
-    enabled on one session would clash on every boot). ``restart``: a running
-    mirror is restarted (its project may have moved to a busy session)."""
+    """Start ``unit`` of ``project``: first stop the other units on its session
+    that it can't run beside (returned as [(project, unit)]) — for a replay / a
+    task every one, the live mirrors among them paused till it's over (``due``);
+    for a mirror the replays and tasks, the other mirrors restarted after it so
+    the session's one process mirrors it too. ``restart``: a running mirror is
+    restarted (its project may have moved to another session)."""
     async with _lock:
         holders = await status.session_holders(sysd, project, besides=unit, strict=True)
         mirror = unit == project.live_unit
-        for p, u in holders:
-            await (sysd.disable(u) if mirror and u == p.live_unit else sysd.stop(u))
+        mirrors = [(p, u) for p, u in holders if u == p.live_unit]
+        if mirror:
+            holders = [h for h in holders if h not in mirrors]
+        for _, u in holders:
+            await sysd.stop(u)
         # The runs stopped here hand over the mirrors paused for them: resumed when
-        # they stop, those would kill this unit (Conflicts=) or clash with it on the session.
+        # they stop, those would kill this unit (Conflicts=).
         stopped = {u for _, u in holders} | {unit}
         loaded = load()
         taken = [u for e in loaded if e["after"] in stopped for u in e["resume"] if u != unit]
         entries = [e for e in loaded if e["after"] not in stopped]
         if mirror:
-            for u in taken:  # this mirror replaces them for good, like the running ones
-                try:
-                    await sysd.disable(u)
-                except (SystemdError, ValueError) as e:  # ValueError: its project was deleted
-                    logger.warning("panel: turning off paused %s failed: %s", u, e)
             lives = []
         else:
             lives = list(dict.fromkeys([u for p, u in holders if u == p.live_unit] + taken))
@@ -70,16 +70,41 @@ async def start(sysd: Systemd, runtime: Runtime, project: Project, unit: str, re
             entries.append({"after": unit, "resume": lives, "at": time.time(), "seen": False})
         if entries != loaded:  # a pause dropped (this unit among it) or added
             _save(entries)
-        # a mirror is turned on for good (boot included); a replay / a task runs once
-        if restart:
-            await sysd.restart(unit)
-        elif mirror:
-            await sysd.enable(unit)
-        else:
-            await sysd.start(unit)
+        try:
+            # a mirror is turned on for good (boot included); a replay / a task runs once
+            if restart:
+                await sysd.restart(unit)
+            elif mirror:
+                await sysd.enable(unit)
+            else:
+                await sysd.start(unit)
+            if mirror:
+                # after it's on the boot list: the session's process reads that list at its start
+                for _, u in mirrors:
+                    await sysd.restart(u)
+        finally:
+            # a mirror: the pause of these is dropped from the file above — brought
+            # back even when systemctl failed here, or nothing would
+            for u in taken if mirror else []:  # paused for a run stopped here: back now, beside this one
+                try:
+                    await sysd.start(u)
+                except (SystemdError, ValueError) as e:  # ValueError: its project was deleted
+                    logger.warning("panel: resuming paused %s failed: %s", u, e)
         runtime.mark_started(unit)
         logger.info("panel: started %s (paused: %s)", unit, [u for _, u in holders] or "nothing")
         return holders
+
+
+async def reload(sysd: Systemd, project: Project) -> list:
+    """Restart the other projects' live mirrors running on ``project``'s
+    session: their one process then reads again which projects it mirrors
+    (``project`` turned off, deleted or moved to another session). Returns them."""
+    async with _lock:
+        mirrors = [u for p, u in await status.session_holders(sysd, project, besides=project.live_unit)
+                   if u == p.live_unit]
+        for u in mirrors:
+            await sysd.restart(u)
+        return mirrors
 
 
 async def due(sysd: Systemd) -> list:

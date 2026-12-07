@@ -13,7 +13,7 @@ from aiogram.filters import StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
-from bot import registry, settings, status, texts
+from bot import registry, settings, status, texts, turns
 from bot.callbacks import ActCB, ChoiceCB, NavCB
 from bot.keyboards.common import button, choice_kb, paged_rows, pages
 from bot.registry import YES_DELETE, title
@@ -78,7 +78,7 @@ async def card_view(message: Message, edit: bool, nav: NavCB, *, project: Projec
     st = await status.unit_state(sysd, project.live_unit)
     active = st.active if st else None
     running = bool(st and st.running)
-    pending = info.newer_than(st)
+    pending = info.newer_than(await status.mirror_run(sysd, project, st))
     lines = [
         f"{texts.state_icon(active)} Копирование: <b>{texts.mirror_state(active)}</b>"
         + (f" · с {texts.fmt_ts(st.since)}" if st and st.since and running else ""),
@@ -88,11 +88,11 @@ async def card_view(message: Message, edit: bool, nav: NavCB, *, project: Projec
     ]
     if shared := projects.sharing_session(project):
         lines.append("👤 Этот же аккаунт у проектов: " + ", ".join(esc(project_label(p)) for p in shared)
-                     + " — они работают по очереди, не одновременно.")
+                     + " — их зеркала работают вместе, через одно подключение.")
     if not info.readable:
         lines.append(texts.unreadable(info))
     if running and info.readable and replay.drips(info.data):
-        kind, pairs = await _units.drip_state(sysd, project.live_unit, st)
+        kind, pairs = await _units.drip_state(sysd, project, st)
         if kind == "stopped":
             lines.append(f"⚠️ Копирование старых постов остановилось с ошибкой — {registry.REPLAY}.")
         elif not kind or kind == "idle" and not pending:  # idle and pending: the pace came after the start
@@ -228,7 +228,8 @@ async def _new_icon(message: Message, state: FSMContext, icon: str) -> None:
         "аккаунта работать?\n\n"
         "С этого аккаунта зеркало будет читать каналы-источники и публиковать в ваших каналах. Выберите "
         "аккаунт или добавьте новый.\n\n"
-        "<i>Проекты на одном аккаунте работают по очереди, не одновременно.</i>",
+        "<i>Зеркала проектов на одном аккаунте работают вместе; копирование истории и инструменты — "
+        "по очереди.</i>",
         picker(paths), icon=icon, accounts=paths, then="new",
     )
 
@@ -346,6 +347,8 @@ async def do_delete(callback: CallbackQuery, action: dict, state: FSMContext, pr
         for unit in project.units:  # disabled too: an enabled instance would fail on every boot
             with suppress(SystemdError):
                 await sysd.disable(unit)
+        with suppress(SystemdError):  # the session's mirror process stops mirroring it
+            await turns.reload(sysd, project)
     archive = projects.delete_project(project.key)
     runtime.forget(project)
     logger.info("panel: project %s deleted, archived to %s", project.key, archive)

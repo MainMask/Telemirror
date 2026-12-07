@@ -6,7 +6,7 @@ import pytest
 
 from bot import turns
 from bot.runtime import Runtime
-from bot.systemd import Systemd, parse_show
+from bot.systemd import Systemd, SystemdError, parse_show
 from bot.watcher import Watcher
 from telemirror import projects
 from tests._panel import SHOW, FakeSystemd
@@ -138,15 +138,35 @@ def test_a_replay_brings_its_own_mirror_back(pair):
     assert turns.load()[0]["resume"] == [a.live_unit]
 
 
-def test_a_mirror_replaces_another_mirror_on_its_session(pair):
+def test_a_mirror_joins_another_mirror_on_its_session(pair):
+    """One process per session mirrors every project on it that is on: B is
+    restarted after A is on the boot list, so it reads A in — not stopped."""
     a, b = pair
     fake = FakeSystemd({b.live_unit: "active"})
     projects.set_autostart(b.live_unit, True)
     run(turns.start(Systemd(runner=fake), Runtime(), a, a.live_unit))
-    assert ["systemctl", "--no-block", "stop", b.live_unit] in fake.calls
-    assert ["systemctl", "--no-block", "start", a.live_unit] in fake.calls
-    assert projects.autostart_units() == [a.live_unit]  # B not on the next boot either
+    assert ["systemctl", "--no-block", "stop", b.live_unit] not in fake.calls
+    controls = [c[2:] for c in fake.calls if c[:2] == ["systemctl", "--no-block"]]
+    assert controls == [["start", a.live_unit], ["reset-failed", b.live_unit], ["restart", b.live_unit]]
+    assert sorted(projects.autostart_units()) == sorted([a.live_unit, b.live_unit])
     assert turns.load() == []
+
+
+def test_a_mirror_stops_the_runs_on_its_session(pair):
+    """A run has the session to itself: a mirror started stops it."""
+    a, b = pair
+    fake = FakeSystemd({b.task_unit: "active"})
+    run(turns.start(Systemd(runner=fake), Runtime(), a, a.live_unit))
+    assert ["systemctl", "--no-block", "stop", b.task_unit] in fake.calls
+
+
+def test_reload_restarts_the_other_mirrors_on_the_session(pair):
+    """⏹ / delete / 👤 Аккаунт: the session's process reads again what it mirrors."""
+    a, b = pair
+    fake = FakeSystemd({a.live_unit: "active", b.live_unit: "active", b.past_unit: "active"})
+    assert run(turns.reload(Systemd(runner=fake), a)) == [b.live_unit]
+    controls = [c[2:] for c in fake.calls if c[:2] == ["systemctl", "--no-block"]]
+    assert controls == [["reset-failed", b.live_unit], ["restart", b.live_unit]]
 
 
 def test_a_run_started_over_another_takes_over_its_paused_mirrors(pair):
@@ -167,9 +187,9 @@ def test_a_run_started_over_another_takes_over_its_paused_mirrors(pair):
     assert run(turns.due(sysd)) == [(a.task_unit, [b.live_unit])]
 
 
-def test_a_mirror_started_over_a_run_turns_off_the_mirrors_paused_for_it(pair):
-    """A's replay paused B; then A's mirror is started (it stops the replay).
-    One mirror per session: B is turned off, not brought back next to A."""
+def test_a_mirror_started_over_a_run_brings_back_the_mirrors_paused_for_it(pair):
+    """A's replay paused B; then A's mirror is started (it stops the replay):
+    B comes back now, beside A — mirrors on one session run together."""
     a, b = pair
     fake = FakeSystemd({b.live_unit: "active"})
     sysd = Systemd(runner=fake)
@@ -177,8 +197,29 @@ def test_a_mirror_started_over_a_run_turns_off_the_mirrors_paused_for_it(pair):
     run(turns.start(sysd, Runtime(), a, a.past_unit))
     fake.states = {a.past_unit: "active"}
     run(turns.start(sysd, Runtime(), a, a.live_unit))
-    assert ["systemctl", "--no-block", "stop", b.live_unit] in fake.calls
-    assert b.live_unit not in projects.autostart_units()
+    assert ["systemctl", "--no-block", "stop", a.past_unit] in fake.calls
+    assert ["systemctl", "--no-block", "start", b.live_unit] == fake.calls[-1]
+    assert b.live_unit in projects.autostart_units()
+    assert turns.load() == []
+
+
+def test_a_failed_mirror_start_still_brings_back_the_mirrors_paused_for_the_run(pair):
+    """A's replay paused B; A's mirror is started (it stops the replay) but
+    systemctl fails on it. B's pause is already dropped from the file — the
+    watcher won't bring B back: the start must, failed or not."""
+    a, b = pair
+    fake = FakeSystemd({b.live_unit: "active"})
+    run(turns.start(Systemd(runner=fake), Runtime(), a, a.past_unit))
+    fake.states = {a.past_unit: "active"}
+
+    async def failing(argv):
+        if argv[2:] == ["start", a.live_unit]:
+            return 1, "Access denied"
+        return await fake(argv)
+
+    with pytest.raises(SystemdError, match="Access denied"):
+        run(turns.start(Systemd(runner=failing), Runtime(), a, a.live_unit))
+    assert fake.calls[-1] == ["systemctl", "--no-block", "start", b.live_unit]
     assert turns.load() == []
 
 

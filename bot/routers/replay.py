@@ -97,8 +97,9 @@ async def replay_view(message: Message, edit: bool, nav: NavCB, *, project: Proj
     # Проект's «Изменения ещё не применены», with its 🔁 right here. Not for any
     # other change: ▶️ reads the config itself, the mirror resumes with it.
     live = st if drip else await status.unit_state(sysd, project.live_unit)
-    pending = info.newer_than(live) and (drip or (await _units.drip_state(sysd, project.live_unit, live))[0] == "")
-    line = await _units.last_progress(sysd, unit, st)  # read once: the drip's state and the progress
+    pending = info.newer_than(await status.mirror_run(sysd, project, live)) \
+        and (drip or (await _units.drip_state(sysd, project, live))[0] == "")
+    line = await _units.last_progress(sysd, unit, st, project)  # read once: the drip's state and the progress
     if drip:
         kind, pairs = _units.drip_kind(line) if running else ("", "")
         if not running:
@@ -191,7 +192,9 @@ async def on_pace(callback: CallbackQuery, project: Project, state: FSMContext) 
         "по одному посту из каждого. Старые посты будут выходить равномерно, "
         "вперемешку с новыми, и зеркало не останавливается. Можно от 1 до 100 постов за 1–1440 минут "
         "(до суток). Или пришлите интервал в секундах, например <code>30с</code>: один пост каждые "
-        "30 секунд. Начнётся после перезапуска зеркала.\n\n"
+        "30 секунд. Начнётся после перезапуска зеркала. Если на этом же аккаунте другие проекты тоже "
+        "копируют порциями, аккаунт выкладывает не чаще самого быстрого из их темпов, а каждый проект "
+        "не чаще своего.\n\n"
         f"⚡️ <b>Сразу</b> — пришлите <code>-</code>: после «{registry.title('rpl_start')}» все старые посты "
         "скопируются подряд, а новые на это время подождут (зеркало приостанавливается).\n\n"
         "<i>Выбор действует для всех направлений, где копируются старые посты.</i>",

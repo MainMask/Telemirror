@@ -7,12 +7,15 @@ input does. ``Runner`` is injectable so tests never call systemd.
 
 import asyncio
 import functools
+import logging
 import shutil
 from dataclasses import dataclass
 from typing import Awaitable, Callable, Optional, Sequence
 
 from bot import settings
 from telemirror.projects import ProjectError, load_project, set_autostart
+
+logger = logging.getLogger(__name__)
 
 Runner = Callable[[Sequence[str]], Awaitable[tuple[int, str]]]
 
@@ -186,6 +189,17 @@ class Systemd:
         await self._control("stop", unit)
 
     async def restart(self, unit: str) -> None:
+        """Restarts count towards the unit's StartLimitBurst like crashes do: the
+        panel's (a session's mirrors restarted on every change) must not use it up
+        and leave them failed — the counter is reset first."""
+        try:
+            await self._control("reset-failed", unit)
+        except SystemdError as e:
+            # not loaded (stopped and gone since): no counter to reset. Anything
+            # else (polkit's rule not reinstalled: deploy/bootstrap.sh) said —
+            # the restart goes on, counted.
+            if "not loaded" not in str(e):
+                logger.warning("panel: reset-failed %s failed, restarting it all the same: %s", unit, e)
         await self._control("restart", unit)
 
     async def journal(

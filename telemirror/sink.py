@@ -26,8 +26,11 @@ class LiveSink:
     NOTICE_EVERY_SEC = 60
     STATS_EVERY_SEC = 600
 
-    def __init__(self, key: str, notifier: Optional[BotNotifier], chat_mapping: dict) -> None:
+    def __init__(self, key: str, notifier: Optional[BotNotifier], chat_mapping: dict,
+                 log: logging.Logger = logger) -> None:
+        """``log``: where its errors go — a hosted project's own (``telemirror.live``)."""
         self.key = key
+        self._log = log
         self.failed = FailedQueue(key)
         self.stats = Stats(key, [(s, t) for s, targets in chat_mapping.items() for t in targets])
         self._targets = {s: list(targets) for s, targets in chat_mapping.items()}
@@ -102,4 +105,4 @@ class LiveSink:
             try:
                 flush()
             except OSError as e:
-                logger.error(f"Could not save the mirror's records: {type(e).__name__}: {e}")
+                self._log.error(f"Could not save the mirror's records: {type(e).__name__}: {e}")

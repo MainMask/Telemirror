@@ -24,9 +24,13 @@ class SessionBusy(RuntimeError):
     pass
 
 
-def lock_session(session_file: str, wait: float | None = None) -> None:
+def lock_session(session_file: str, wait: float | None = None, owner: str = "",
+                 config_read: float | None = None) -> None:
     """Take the session's lock, waiting up to ``wait`` seconds (``WAIT_SEC``)
-    for it, or raise ``SessionBusy`` naming the holder."""
+    for it, or raise ``SessionBusy`` naming the holder. ``owner``: the holder's
+    unit, written into the lock file (the panel finds a session's live mirror by it).
+    ``config_read``: when the holder read its config (before the wait), written
+    too — the panel's «not applied yet» is counted from it."""
     if fcntl is None:
         return
     path = f"{session_file}.lock"
@@ -49,5 +53,6 @@ def lock_session(session_file: str, wait: float | None = None) -> None:
             f"({holder or 'unknown'}) — stop it first."
         ) from None
     os.ftruncate(fd, 0)
-    os.pwrite(fd, f"pid {os.getpid()}: {' '.join(sys.argv)}".encode(), 0)
+    read = f" config-read {int(config_read)}" if config_read is not None else ""  # floored: not later than it was
+    os.pwrite(fd, f"pid {os.getpid()}{' ' + owner if owner else ''}{read}: {' '.join(sys.argv)}".encode(), 0)
     _held[path] = fd  # kept open: the lock lives as long as the process

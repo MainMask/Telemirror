@@ -1,8 +1,7 @@
 """
 Enables "Restrict Saving Content" (the ``noforwards`` flag — blocks
 subscribers from copying/forwarding content) on every recipient channel and
-supergroup: live ones (CHAT_MAPPING from mirror.config.yml) and course ones
-(citadel_courses.config.yml, which telemirror.config itself does not read).
+supergroup of the config (CHAT_MAPPING).
 
 Usage:
     python -m telemirror.tasks.restrict_saving            # with confirmation
@@ -12,22 +11,15 @@ Usage:
 
 import functools
 import logging
-from pathlib import Path
 from typing import Set
 
-import yaml
 from telethon.errors import ChatAdminRequiredError, RightForbiddenError
 from telethon.tl.functions.messages import ToggleNoForwardsRequest
 
 from telemirror.account import open_account
-from telemirror.config import CHAT_MAPPING, LOG_LEVEL, TELEMIRROR_PROJECT, _parse_chat_topic
+from telemirror.config import CHAT_MAPPING, LOG_LEVEL
 from telemirror.tasks._common import confirm, run_task
 from telemirror.tasks._common import safe_call as _safe_call
-
-# telemirror.config does not load the courses config (only telemirror.past reads it), but
-# Restrict Saving is needed on course recipients too — read the ids straight
-# from the file, the same way setup_mirrors.step_final_verify does.
-from telemirror.tasks.setup_mirrors import COURSES_CONFIG_PATH
 
 # ToggleNoForwards fails with these when the account isn't admin of a recipient —
 # treat as "skip", like a private channel (same handling as anonymize_groups.py).
@@ -44,28 +36,8 @@ def collect_recipient_ids(chat_mapping) -> Set[int]:
     return {tgt_id for tgt_map in chat_mapping.values() for tgt_id in tgt_map}
 
 
-def course_recipient_ids(path: Path = COURSES_CONFIG_PATH) -> Set[int]:
-    """Recipient ids from citadel_courses.config.yml (empty if the file is absent)."""
-    if not path.exists():
-        return set()
-    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    return {
-        _parse_chat_topic(target)[0]
-        for direction in data.get("directions", [])
-        for target in direction.get("to", [])
-    }
-
-
-def recipient_ids_of_run(chat_mapping, project) -> Set[int]:
-    """Run as a project (the panel's 🛠 Инструменты): only its own recipients —
-    the courses are a project of their own. Without one (by hand, pre-project
-    setup): the live mapping plus the course config, as before."""
-    ids = collect_recipient_ids(chat_mapping)
-    return ids if project else ids | course_recipient_ids()
-
-
 async def _run(logger: logging.Logger, dry_run: bool, assume_yes: bool = False) -> None:
-    recipient_ids = recipient_ids_of_run(CHAT_MAPPING, TELEMIRROR_PROJECT)
+    recipient_ids = collect_recipient_ids(CHAT_MAPPING)
     if not recipient_ids:
         logger.warning("CHAT_MAPPING is empty — nothing to configure.")
         return

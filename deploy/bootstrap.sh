@@ -66,7 +66,7 @@ for unit in "${UNITS[@]}"; do
 done
 
 echo
-echo "== 4/7 polkit: the panel may start/stop/restart our units =="
+echo "== 4/7 polkit: the panel may start/stop/restart (and reset-failed) our units =="
 install -m 644 -o root -g root "$REPO_DIR/deploy/polkit/50-telemirror.rules" /etc/polkit-1/rules.d/50-telemirror.rules
 echo "  /etc/polkit-1/rules.d/50-telemirror.rules"
 

@@ -24,7 +24,7 @@ from telemirror.account import open_account
 from telemirror.config import CHAT_MAPPING, DB_URL, LOG_LEVEL, TELEMIRROR_PROJECT
 from telemirror.directions import DirectionConfig
 from telemirror.messagefilters import FilterAction, MediaDownloadError
-from telemirror.mirroring import LINK_UNRESOLVED, EventProcessor, caption_too_long
+from telemirror.mirroring import LINK_UNRESOLVED, EventProcessor, SendLater, caption_too_long
 from telemirror.misc.links import private_message_link
 from telemirror.notify import BotNotifier
 from telemirror.misc.log_setup import setup_stdout_logger
@@ -221,6 +221,7 @@ async def _replay_direction(
     turns: Optional["_Turns"] = None,
     max_id: int = 0,
     live: Optional[EventProcessor] = None,
+    chat_mapping: Optional[dict] = None,
 ) -> int:
     """One pass over a channel's history for a (source, target) pair.
 
@@ -232,6 +233,7 @@ async def _replay_direction(
     but for a last_n's scan for where its posts begin (those, one at a time).
     `max_id`: a drip's bound (exclusive), fixed at the mirror's start.
     `live`: a drip's — the live mirror's processor, see `EventProcessor`.
+    `chat_mapping`: a drip's — its project's (default: this process's `CHAT_MAPPING`).
     Returns the number of messages/albums processed — a drip's: sent.
     """
     pm = cfgs[0].past_mode
@@ -282,7 +284,7 @@ async def _replay_direction(
         # +10 covers the worst case since Telegram caps albums at ~10 items.
         # iter_message_groups keeps each boundary album whole, so no manual
         # grouped_id tracking is needed here.
-        async with turns.scan if turns is not None else nullcontext():
+        async with turns.account.scan if turns is not None else nullcontext():
             async for group in iter_message_groups(
                 client.iter_messages(source_id, limit=pm.last_n + 10, max_id=max_id)
             ):
@@ -331,12 +333,19 @@ async def _replay_direction(
 
     if iter_total > 0:
         if pm.drip_interval is not None:
-            # the pairs take turns: this one's next post comes after each other pair's
+            # the pairs take turns: this one's next post comes after each other
+            # pair's — the project's at its pace; and on the account (``AccountPace``)
+            # the projects' posts take turns: after one of each other project's
             pairs = turns.left if turns is not None else 1
+            projects = turns.account.projects if turns is not None else 1
+            gap = (turns.account.gap if turns is not None else None) or 0.0
+            per_post = pairs * max(pm.drip_interval, gap * projects)
             eta_str = (
-                f", at most ≈{_format_duration(iter_total * pm.drip_interval * pairs)} "
+                f", at most ≈{_format_duration(iter_total * per_post)} "
                 f"(one post every {_format_duration(pm.drip_interval)}"
-                + (f" from {pairs} pair(s) in turn" if pairs > 1 else "") + ", albums count once)"
+                + (f" from {pairs} pair(s) in turn" if pairs > 1 else "")
+                + (f", {projects - 1} other project(s) on the account" if projects > 1 else "")
+                + ", albums count once)"
             )
         elif pm.send_delay > 0:
             eta_str = (
@@ -347,15 +356,32 @@ async def _replay_direction(
             eta_str = ""
         logger.info(f"{prefix}: ~{iter_total} message(s) to process{eta_str}")
 
+    account = turns.account if turns is not None else None
+    on_account = False  # the account's turn held (``AccountPace``): from its wait till the post went
+
+    async def before_send() -> None:
+        """A post about to go (past its skips and filters: what isn't sent
+        isn't asked): the account's turn. Not free now — ``SendLater``: waited
+        for outside the fan-out (it holds what the live mirror's share), the
+        post read again then — and its filters run again on it (a re-upload
+        twice): it may have changed meanwhile."""
+        nonlocal on_account
+        if account is None or on_account:
+            return
+        if not await account.try_take():
+            raise SendLater
+        on_account = True
+
     # Full CHAT_MAPPING is needed so _try_rewrite_tg_link can resolve cross-channel links.
     # Override only the current source to this single target pair to keep routing correct.
     processor = EventProcessor(
-        chat_mapping={**CHAT_MAPPING, source_id: {target_id: cfgs}},
+        chat_mapping={**(CHAT_MAPPING if chat_mapping is None else chat_mapping), source_id: {target_id: cfgs}},
         database=database,
         client=client,
         logger=logger,
         strict_media_errors=True,  # exhausted transient download → retry, not degrade
         live=live,
+        before_send=before_send if account is not None else None,
     )
 
     processed = 0
@@ -393,6 +419,8 @@ async def _replay_direction(
             # Kept in the DB: a restart (even a crash loop) waits out the rest
             # of the interval instead of sending the next post at once.
             await database.set_drip_sent(source_id, target_id, time.time())
+            if turns is not None:
+                turns.account.sent(time.time() - (monotonic() - started))
             overall = f" · {turns.done}/{turns.pairs} pair(s) done" if turns is not None else ""
             logger.info(f"{prefix}: sent a post, gone through {messages_done}/{iter_total}, next in "
                         f"{_format_duration(pm.drip_interval)}{overall}")
@@ -452,24 +480,39 @@ async def _replay_direction(
     # iter_message_groups drops non-Message items (service messages): they produce
     # no mirror, so they no longer advance the checkpoint (same as _sync_broadcast_channel).
     fetched_again = True
-    while fetched_again:
-        fetched_again = False
-        async for group in iter_message_groups(client.iter_messages(source_id, **iter_kwargs)):
-            if bounded_resume and messages_done >= iter_total:
-                break
-            if pm.drip_interval is not None and await wait_turn():
-                # Regression: fetched 100 at a time, a drip's posts went out as
-                # they were hours before — an edit or a delete meanwhile found
-                # no mirror for the live mirror to change. After a wait they're
-                # fetched again, from the checkpoint: as they are now, the
-                # deleted gone.
-                resume_from = await database.get_past_mode_checkpoint(source_id, target_id)
-                if resume_from is not None:
-                    iter_kwargs["min_id"] = resume_from
-                    iter_kwargs.pop("offset_date", None)
-                fetched_again = True
-                break
-            await process(group)
+    try:
+        while fetched_again:
+            fetched_again = False
+            async for group in iter_message_groups(client.iter_messages(source_id, **iter_kwargs)):
+                if bounded_resume and messages_done >= iter_total:
+                    break
+                waited = pm.drip_interval is not None and await wait_turn()
+                if not waited:
+                    try:
+                        await process(group)
+                    except SendLater:
+                        assert account is not None  # only its before_send says so
+                        await account.take()
+                        on_account = True
+                        waited = True  # read again: as it is now, an edit or a delete meanwhile in
+                if waited:
+                    # Regression: fetched 100 at a time, a drip's posts went out as
+                    # they were hours before — an edit or a delete meanwhile found
+                    # no mirror for the live mirror to change. After a wait they're
+                    # fetched again, from the checkpoint: as they are now, the
+                    # deleted gone.
+                    resume_from = await database.get_past_mode_checkpoint(source_id, target_id)
+                    if resume_from is not None:
+                        iter_kwargs["min_id"] = resume_from
+                        iter_kwargs.pop("offset_date", None)
+                    fetched_again = True
+                    break
+                if account is not None and on_account:
+                    on_account = False
+                    account.give()
+    finally:
+        if account is not None and on_account:
+            account.give()
 
     if owed is not None and turns is not None and turns.left > 1:
         # The other pairs' next post only after this one's interval; with none
@@ -494,11 +537,13 @@ async def _wait_rest(last_sent: Optional[float], interval: float, logger: loggin
         await asyncio.sleep(left)
 
 
-async def _notify_skipped(source_id: int, message_id: int, unit: str, logger: logging.Logger) -> None:
+async def _notify_skipped(source_id: int, message_id: int, unit: str, logger: logging.Logger,
+                          key: Optional[str] = None) -> None:
     """Tell the panel's admins that past_mode gave up on one message (Telegram
     couldn't serve the file). Best effort — must not break the replay loop.
-    ``unit``: whose journal its button opens — a drip's is the live mirror's."""
-    notifier = BotNotifier.from_env(TELEMIRROR_PROJECT, unit)
+    ``unit``: whose journal its button opens — a drip's is the live mirror's.
+    ``key``: the project (default: this process's)."""
+    notifier = BotNotifier.from_env(key or TELEMIRROR_PROJECT, unit)
     if notifier is None:
         return
     link = private_message_link(source_id, message_id)
@@ -534,6 +579,8 @@ async def _replay_with_retry(
     turns: Optional["_Turns"] = None,
     max_id: int = 0,
     live: Optional[EventProcessor] = None,
+    chat_mapping: Optional[dict] = None,
+    key: Optional[str] = None,
 ) -> int:
     """Run `_replay_direction`, retrying on a >threshold FloodWait or an
     exhausted transient media download (`MediaDownloadError`). A drip's
@@ -550,7 +597,7 @@ async def _replay_with_retry(
         try:
             return await _replay_direction(
                 client, database, source_id, target_id, cfgs, logger, total, turns=turns, max_id=max_id,
-                live=live,
+                live=live, chat_mapping=chat_mapping,
             )
         except FLOOD_ERRORS as e:
             flood_failures = flood.bump(await database.get_past_mode_checkpoint(source_id, target_id))
@@ -593,7 +640,7 @@ async def _replay_with_retry(
                 )
                 assert cfgs[0].past_mode is not None
                 unit = "past" if cfgs[0].past_mode.drip_interval is None else "live"
-                await _notify_skipped(source_id, e.failed_message_id, unit, logger)
+                await _notify_skipped(source_id, e.failed_message_id, unit, logger, key)
                 await database.set_past_mode_checkpoint(source_id, target_id, e.message_id)
                 media.n, media.at = 0, e.message_id
                 continue
@@ -612,12 +659,13 @@ async def _edit_links_pass(
     pairs: Dict[Tuple[int, int], List[DirectionConfig]],
     logger: logging.Logger,
     beside_live: bool = False,
+    chat_mapping: Optional[dict] = None,
 ) -> bool:
     """Second pass: fixes cross-channel links in already-sent messages.
     False: Telegram didn't give some messages, or the network failed an edit
     (left unfixed — worth another pass; a mirror it won't let edit isn't:
     that one wouldn't change). ``beside_live``: a drip's, the live mirror
-    running too."""
+    running too. ``chat_mapping``: as `_replay_direction`'s."""
     complete = True
     for (source_id, target_id), cfgs in pairs.items():
         # Work here is pair-wide (binding_id is keyed by channel pair); the
@@ -636,7 +684,7 @@ async def _edit_links_pass(
             continue
 
         processor = EventProcessor(
-            chat_mapping={**CHAT_MAPPING, source_id: {target_id: [cfg]}},
+            chat_mapping={**(CHAT_MAPPING if chat_mapping is None else chat_mapping), source_id: {target_id: [cfg]}},
             database=database,
             client=client,
             logger=logger,
@@ -862,6 +910,13 @@ def history_pairs(chat_mapping: dict, drip: bool) -> Dict[Tuple[int, int], List[
 # mirror's logger — `telemirror` — would send each to the admins); what they
 # need to know (it stopped, it's done, a post skipped) is told to them.
 DRIP_LOGGER = "past_mode"
+
+
+def drip_logger(key: Optional[str] = None) -> str:
+    """The drip's logger: ``DRIP_LOGGER``, another project's hosted on this
+    session ``past_mode@<key>`` — its lines told apart in the one journal."""
+    return DRIP_LOGGER if key is None else f"{DRIP_LOGGER}@{key}"
+
 # Its last line in the run's journal once every history is copied (the
 # panel's ⏪ Старые посты and 📁 Проект read it: bot/routers/_units.py).
 DRIP_DONE = "[PastMode] drip: done"
@@ -873,21 +928,90 @@ DRIP_STOPPED = "drip stopped, the live mirror goes on"
 _LINKS_LEFT = ", links left to fix"
 
 
+class AccountPace:
+    """The drips of every project on one account (one process per session:
+    ``telemirror.live`` hosts them all) together: a post at most every ``gap``,
+    the shortest of their paces — each project still at its own (``_Turns``),
+    a slow one not holding back a fast one."""
+
+    def __init__(self) -> None:
+        self._paces: List[float] = []  # the shortest pace of each project dripping now
+        self.last = 0.0  # when the account's last post went (time.time(): a restart's from the DB)
+        self._lock = asyncio.Lock()
+        self._waiting = 0  # in ``take`` for the lock: a ``try_take`` doesn't jump them
+        # last_n's scans for where their posts begin: one at a time — not
+        # every pair's at once from the one account.
+        self.scan = asyncio.Lock()
+
+    @property
+    def gap(self) -> Optional[float]:
+        """The shortest pace of the projects dripping now — not of one done
+        already: the slower ones left aren't let post faster together."""
+        return min(self._paces, default=None)
+
+    @property
+    def projects(self) -> int:
+        """The projects dripping now, for the estimate."""
+        return len(self._paces)
+
+    def join(self, interval: float, last_sent: Optional[float]) -> None:
+        """A project's drip starting (``leave`` once it's over): its shortest
+        pace, its last post (the DB's)."""
+        self._paces.append(interval)
+        self.last = max(self.last, last_sent or 0.0)
+
+    def leave(self, interval: float) -> None:
+        self._paces.remove(interval)
+
+    def _left(self) -> float:
+        """Till ``gap`` after the last post (capped by it: a clock set back
+        doesn't make it wait longer)."""
+        return 0.0 if self.gap is None else min(self.gap, self.last + self.gap - time.time())
+
+    async def try_take(self) -> bool:
+        """The account's turn now, without waiting (``give`` it back): False —
+        another project holds it or waits for it, or the gap isn't over."""
+        if self._lock.locked() or self._waiting or self._left() > 0:
+            return False
+        await self._lock.acquire()  # free, no one waiting: taken at once
+        return True
+
+    async def take(self) -> None:
+        """The account's turn (``give`` it back): after the others' waiting
+        for it, ``gap`` after the last post."""
+        self._waiting += 1
+        try:
+            await self._lock.acquire()
+        finally:
+            self._waiting -= 1
+        if (left := self._left()) > 0:
+            try:
+                await asyncio.sleep(left)
+            except BaseException:  # cancelled (the mirror stopping): the turn not left held for good
+                self._lock.release()
+                raise
+
+    def give(self) -> None:
+        self._lock.release()
+
+    def sent(self, at: float) -> None:
+        self.last = max(self.last, at)
+
+
 class _Turns:
     """A drip's one pace for the whole project: its pairs' passes run at once
     but take turns, round and round (``asyncio.Lock``: first come, first
     served) — a pass keeps the turn till it has sent a post and waited the
-    interval out (what it skips costs no time), then the next pair's post."""
+    interval out (what it skips costs no time), then the next pair's post.
+    ``account``: the pace of every project's drip on the account."""
 
-    def __init__(self, pairs: int) -> None:
+    def __init__(self, pairs: int, account: Optional[AccountPace] = None) -> None:
         self.pairs = pairs
         self.done = 0  # pairs finished, for the progress line
         self.left = pairs  # pairs still taking turns (not finished, not given up), for the estimate
+        self.account = account or AccountPace()
         self._lock = asyncio.Lock()
         self._holder: Optional[Tuple[int, int]] = None
-        # last_n's scans for where their posts begin: off the turn, one at a
-        # time — not every pair's at once from the one account.
-        self.scan = asyncio.Lock()
 
     async def take(self, pair: Tuple[int, int]) -> bool:
         """True — it wasn't the pair's: taken now, maybe after the others' posts."""
@@ -904,16 +1028,21 @@ class _Turns:
 
 
 async def drip_history(client: TelegramClient, database: Database, logger: logging.Logger,
-                       live: Optional[EventProcessor] = None) -> None:
+                       live: Optional[EventProcessor] = None, chat_mapping: Optional[dict] = None,
+                       key: Optional[str] = None, account: Optional[AccountPace] = None) -> None:
     """The live mirror's background task: the drip directions' history, the
     pairs taking turns at the project's one pace (🐢 Темп: a post every
     interval, from each channel in turn — not one per pair, many pairs
     flooding a target and the account), then the link-fixing pass. A pair that
     finished this very history (its strategy) isn't gone through again. Gives
     up (``logger``: the admins told) without taking the mirror down; the next
-    start resumes from the checkpoints. ``live``: the mirror's processor."""
+    start resumes from the checkpoints. ``live``: the mirror's processor.
+    ``chat_mapping`` / ``key``: another project's on this session, hosted by
+    this mirror (default: this process's own) — its journal lines then under
+    ``past_mode@<key>`` (``drip_logger``). ``account``: the pace shared with the
+    drips of the other projects on the account (``AccountPace``; default: its own)."""
     try:
-        await _drip_history(client, database, logger, live)
+        await _drip_history(client, database, logger, live, chat_mapping, key, account)
     except Exception as e:
         # The DB down at the start, say: the mirror only cancels this task at
         # its stop, it never looks at how it ended — said here or never.
@@ -921,8 +1050,10 @@ async def drip_history(client: TelegramClient, database: Database, logger: loggi
 
 
 async def _drip_history(client: TelegramClient, database: Database, logger: logging.Logger,
-                        live: Optional[EventProcessor]) -> None:
-    pairs = history_pairs(CHAT_MAPPING, drip=True)
+                        live: Optional[EventProcessor], chat_mapping: Optional[dict] = None,
+                        key: Optional[str] = None, account: Optional[AccountPace] = None) -> None:
+    mapping = CHAT_MAPPING if chat_mapping is None else chat_mapping
+    pairs = history_pairs(mapping, drip=True)
     todo, links_left, finished = {}, {}, {}
     sent_at = []
     for (src, tgt), cfgs in pairs.items():
@@ -936,7 +1067,7 @@ async def _drip_history(client: TelegramClient, database: Database, logger: logg
             todo[(src, tgt)] = cfgs
         else:
             finished[(src, tgt)] = cfgs
-    quiet = logging.getLogger(DRIP_LOGGER)
+    quiet = logging.getLogger(drip_logger(key))
     if not todo and not links_left:
         quiet.info(DRIP_DONE)  # every run says so: the panel reads this run's journal
         return
@@ -981,33 +1112,39 @@ async def _drip_history(client: TelegramClient, database: Database, logger: logg
             quiet.warning("[PastMode] drip: the directions have different paces ("
                           + ", ".join(_format_duration(i) for i in sorted(intervals))
                           + ") — each pair waits its own after its post")
-        await _wait_rest(max(sent_at, default=None), max(intervals), quiet, "[PastMode] drip")
-        turns = _Turns(len(todo))
+        account = account or AccountPace()
+        account.join(min(intervals), max(sent_at, default=None))
+        try:
+            await _wait_rest(max(sent_at, default=None), max(intervals), quiet, "[PastMode] drip")
+            turns = _Turns(len(todo), account)
 
-        async def one(src: int, tgt: int, cfgs: List[DirectionConfig]) -> Optional[int]:
-            """What the pair sent; None — it gave up (told at once; the others go
-            on, it's tried again next start)."""
-            try:
-                bound = bounds[src]
-                if isinstance(bound, Exception):  # a fresh one per pair: its traceback isn't stacked
-                    raise RuntimeError(f"its newest post not found: {type(bound).__name__}: {bound}") from bound
-                sent = await _replay_with_retry(client, database, src, tgt, cfgs, quiet,
-                                                total=totals.get(src), turns=turns, max_id=bound, live=live)
-                await database.set_drip_done(src, tgt, _strategy_label(cfgs[0].past_mode) + _LINKS_LEFT)
-            except Exception as e:
-                # Not DRIP_STOPPED: the panel would show the whole drip stopped
-                # till the next pair's post — the run's last line says it then.
-                logger.error(f"[PastMode] {src}→{tgt}: gave up copying its history — the other pairs "
-                             f"and the live mirror go on, tried again next start. {type(e).__name__}: {e}",
-                             exc_info=True)
-                return None
-            finally:
-                turns.give((src, tgt))
-                turns.left -= 1
-            turns.done += 1
-            return sent
+            async def one(src: int, tgt: int, cfgs: List[DirectionConfig]) -> Optional[int]:
+                """What the pair sent; None — it gave up (told at once; the others go
+                on, it's tried again next start)."""
+                try:
+                    bound = bounds[src]
+                    if isinstance(bound, Exception):  # a fresh one per pair: its traceback isn't stacked
+                        raise RuntimeError(f"its newest post not found: {type(bound).__name__}: {bound}") from bound
+                    sent = await _replay_with_retry(client, database, src, tgt, cfgs, quiet,
+                                                    total=totals.get(src), turns=turns, max_id=bound, live=live,
+                                                    chat_mapping=mapping, key=key)
+                    await database.set_drip_done(src, tgt, _strategy_label(cfgs[0].past_mode) + _LINKS_LEFT)
+                except Exception as e:
+                    # Not DRIP_STOPPED: the panel would show the whole drip stopped
+                    # till the next pair's post — the run's last line says it then.
+                    logger.error(f"[PastMode] {src}→{tgt}: gave up copying its history — the other pairs "
+                                 f"and the live mirror go on, tried again next start. {type(e).__name__}: {e}",
+                                 exc_info=True)
+                    return None
+                finally:
+                    turns.give((src, tgt))
+                    turns.left -= 1
+                turns.done += 1
+                return sent
 
-        results = await asyncio.gather(*(one(src, tgt, cfgs) for (src, tgt), cfgs in todo.items()))
+            results = await asyncio.gather(*(one(src, tgt, cfgs) for (src, tgt), cfgs in todo.items()))
+        finally:  # over, or the mirror stopping: the account's pace is the others' again
+            account.leave(min(intervals))
     # Regression: the pairs were done before their links were fixed — a pass
     # that failed (or Telegram not giving some posts) left them unfixed for good.
     fix = {**links_left, **{pair: cfgs for (pair, cfgs), sent in zip(todo.items(), results, strict=True)
@@ -1026,7 +1163,8 @@ async def _drip_history(client: TelegramClient, database: Database, logger: logg
     unfixed = []
     for (src, tgt), cfgs in fix.items():
         try:
-            complete = await _edit_links_pass(client, database, {(src, tgt): cfgs}, quiet, beside_live=True)
+            complete = await _edit_links_pass(client, database, {(src, tgt): cfgs}, quiet, beside_live=True,
+                                              chat_mapping=mapping)
         except Exception as e:
             quiet.warning(f"[PastMode] {src}→{tgt}: fixing links failed", exc_info=True)
             unfixed.append(f"{src}→{tgt}: {type(e).__name__}: {e}")
@@ -1046,11 +1184,11 @@ async def _drip_history(client: TelegramClient, database: Database, logger: logg
         return
     quiet.info(DRIP_DONE)
     if any(results) or links_left:  # not told before: its links were left
-        await _notify_done(logger)
+        await _notify_done(logger, key)
 
 
-async def _notify_done(logger: logging.Logger) -> None:
-    notifier = BotNotifier.from_env(TELEMIRROR_PROJECT, "live")
+async def _notify_done(logger: logging.Logger, key: Optional[str] = None) -> None:
+    notifier = BotNotifier.from_env(key or TELEMIRROR_PROJECT, "live")
     if notifier is not None and not await notifier.send("✅ Копирование истории порциями закончено."):
         logger.warning("could not tell the admins the drip is done")
 

@@ -1,7 +1,8 @@
 """Data gathering shared by several screens (no UI text here)."""
 
 import logging
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, replace
 from functools import cached_property
 from typing import Any, Optional, Sequence
 
@@ -26,6 +27,48 @@ def find(key: str) -> Optional[Project]:
         return load_project(key)
     except ProjectError:
         return None
+
+
+def _lock_of(project: Project) -> tuple[str, Optional[float]]:
+    """The text of ``project``'s session lock file and when it was written
+    (by the process that took the session last); ("", None) if there's none."""
+    path = project.session_path.with_name(project.session_path.name + ".lock")
+    try:
+        return path.read_text(errors="replace"), path.stat().st_mtime
+    except OSError:
+        return "", None
+
+
+def host_of(project: Project) -> Project:
+    """The project whose live mirror process last took ``project``'s session —
+    the one process mirroring every project on it (``telemirror.live``): its
+    lock file names it. ``project`` itself when it doesn't say."""
+    m = re.search(r"telemirror@([a-z0-9-]+)\.service", _lock_of(project)[0])
+    host = find(m[1]) if m else None
+    if host is None or host.session_path.resolve() != project.session_path.resolve():
+        return project
+    return host
+
+
+async def mirror_run(sysd: Systemd, project: Project, st: Optional[UnitState]) -> Optional[UnitState]:
+    """The run that has ``project``'s config: its live unit's (``st``), or —
+    hosted by another project's process (``host_of``) — that one's. Its
+    ``since``: when that process read the config — its own before it took the
+    session (up to ``WAIT_SEC`` before: the lock file says when), the hosted
+    ones' after (the lock file written). Not systemd's: a mirror's that waited
+    for the session and started over in place to host it is the wait's start."""
+    if st is None or not st.running:
+        return st
+    host = host_of(project)
+    if host.key != project.key:
+        st = await unit_state(sysd, host.live_unit)
+        if st is None or not st.running:
+            return st
+    text, written = _lock_of(host)
+    if written is not None and host.live_unit in text:
+        read = re.search(r" config-read (\d+)", text) if host.key == project.key else None
+        st = replace(st, since=int(read[1]) if read else int(written))
+    return st
 
 
 async def unit_states(sysd: Systemd, units: Sequence[str]) -> list[Optional[UnitState]]:

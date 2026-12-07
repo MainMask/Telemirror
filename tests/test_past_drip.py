@@ -2,6 +2,8 @@
 one post every ``minutes*60/posts`` seconds, waiting only after a post it sent."""
 
 import asyncio
+import heapq
+import itertools
 import logging
 
 import pytest
@@ -214,7 +216,7 @@ def _drip_mapping(monkeypatch, mapping=None):
                         mapping or {SRC: {TGT: [_cfg(_drip(full_history=True))]}})
     told, replayed = [], []
 
-    async def notify(logger):
+    async def notify(logger, key=None):
         told.append(True)
 
     async def links(*a, **kw):
@@ -246,6 +248,23 @@ def test_a_finished_history_isnt_gone_through_again(monkeypatch):
     assert run(db.get_drip_state(SRC, TGT)) == (None, "full_history")
     run(past_mode.drip_history(_NO_POSTS, db, _LOG))  # a restart after it's done
     assert len(replayed) == 1 and told == [True]
+
+
+def test_a_hosted_projects_drip_is_its_own(monkeypatch):
+    """Another project on the session, hosted by this mirror (telemirror.live):
+    its pairs, its journal lines (past_mode@<key>), its admins' notice."""
+    _drip_mapping(monkeypatch, {SRC + 1: {TGT: [_cfg(_drip(full_history=True))]}})  # this process's own
+    told, replayed = [], []
+
+    async def notify(logger, key=None):
+        told.append(key)
+
+    monkeypatch.setattr(past_mode, "_notify_done", notify)
+    _replays(monkeypatch, replayed)
+    mapping = {SRC: {TGT: [_cfg(_drip(full_history=True))]}}
+    run(past_mode.drip_history(_NO_POSTS, run(InMemoryDatabase()), _LOG, chat_mapping=mapping, key="other"))
+    assert replayed == [(SRC, "past_mode@other")]
+    assert told == ["other"]
 
 
 def test_a_history_copied_later_fixes_the_finished_pairs_links_too(monkeypatch):
@@ -438,6 +457,56 @@ def test_a_pair_that_gives_up_leaves_the_others_and_the_mirror_running(monkeypat
     assert run(db.get_drip_state(other, TGT))[1] == "full_history"
 
 
+class _VirtualTime:
+    """``asyncio.sleep`` and the clocks (``time.time``, ``monotonic``) of
+    ``telemirror.past`` on a virtual time: no real wait, and the sleepers wake
+    in the order of their deadlines, the clock moved on only once every task is
+    waiting — the account's pace (``AccountPace``) sees the time a project's own
+    wait took, two projects' waits overlap as they would. ``on_sleep``: told of each."""
+
+    def __init__(self, monkeypatch, on_sleep=None) -> None:
+        self.now = 1_000_000.0
+        self._sleepers: list = []  # (deadline, seq, future): at one deadline, in the order they slept
+        self._seq = itertools.count()
+        self._real_sleep = asyncio.sleep
+        self._on_sleep = on_sleep
+        monkeypatch.setattr(past_mode.asyncio, "sleep", self.sleep)
+        monkeypatch.setattr(past_mode.time, "time", lambda: self.now)
+        monkeypatch.setattr(past_mode, "monotonic", lambda: self.now)
+
+    async def sleep(self, seconds) -> None:
+        if self._on_sleep:
+            self._on_sleep(seconds)
+        if seconds <= 0:
+            await self._real_sleep(0)
+            return
+        future = asyncio.get_running_loop().create_future()
+        heapq.heappush(self._sleepers, (self.now + seconds, next(self._seq), future))
+        await future
+
+    def run(self, coro):
+        async def drive():
+            task = asyncio.ensure_future(coro)
+            while not task.done():
+                for _ in range(50):  # every task on as far as it gets without the clock
+                    await self._real_sleep(0)
+                for _ in range(1000):  # a task with a longer way to its sleep: let it get there
+                    if task.done() or self._sleepers:
+                        break
+                    await self._real_sleep(0)
+                if task.done():
+                    break
+                # nothing asleep, nothing done: stuck (a turn never given back) — not a hung run
+                assert self._sleepers, "deadlock: every task waits, none on the clock"
+                deadline, _, future = heapq.heappop(self._sleepers)
+                self.now = max(self.now, deadline)
+                if not future.done():  # a sleeper cancelled meanwhile: nobody to wake
+                    future.set_result(None)
+            return task.result()
+
+        return run(drive())
+
+
 def test_the_pairs_take_turns_at_the_projects_one_pace(monkeypatch, caplog):
     """Regression: every pair ran at its own pace at once — 29 sources into one
     channel sent it 29 old posts per interval, 199 pairs flooded the account.
@@ -462,21 +531,131 @@ def test_the_pairs_take_turns_at_the_projects_one_pace(monkeypatch, caplog):
                 await db.insert_batch([MirrorMessage(msg.id, chat, msg.id + 900, TGT)])
                 events.append((chat, msg.id))
 
-    real_sleep = asyncio.sleep
-
-    async def sleep(seconds):
-        events.append("wait")
-        await real_sleep(0)  # the other pairs get to run here, the turn still held
-
     monkeypatch.setattr(past_mode, "EventProcessor", Proc)
-    monkeypatch.setattr(past_mode.asyncio, "sleep", sleep)
+    clock = _VirtualTime(monkeypatch, on_sleep=lambda seconds: events.append("wait"))
     with caplog.at_level(logging.INFO, logger=past_mode.DRIP_LOGGER):
-        run(past_mode.drip_history(_DripClient([_msg(i) for i in (1, 2, 3)]), db, _LOG))
+        clock.run(past_mode.drip_history(_DripClient([_msg(i) for i in (1, 2, 3)]), db, _LOG))
     # its estimate counts the other pair's turns too
     assert "at most ≈54min (one post every 9min from 2 pair(s) in turn" in caplog.text
     # the last post's interval isn't waited out: no pair left to wait for it
     assert events == [(SRC, 1), "wait", (other, 2), "wait", (SRC, 2), "wait", (other, 3), "wait",
                       (SRC, 3)]
+
+
+_B_SRC, _B_TGT = -1003333333333, -1004444444444
+
+
+def _two_projects(monkeypatch, a_interval, b_interval, db=None, posts=5, clock=None, a_filters=()):
+    """Project A (SRC → TGT, a post every ``a_interval``) and B (_B_SRC →
+    _B_TGT, ``b_interval``) dripping on one account, hosted by one process:
+    one ``AccountPace``. ``a_filters``: A's posts its filters drop. Returns the
+    posts sent, (source, id, when since the start)."""
+    _drip_mapping(monkeypatch)
+    db = db or run(InMemoryDatabase())
+    target = {SRC: TGT, _B_SRC: _B_TGT}
+    sends = []
+
+    class Proc:
+        def __init__(self, before_send=None, **kw):
+            self.before_send = before_send
+
+        async def new_message(self, chat, msg, link):
+            # as EventProcessor's fan-out: the skips and filters, then the account's turn
+            if await db.get_messages(msg.id, chat) or (chat == SRC and msg.id in a_filters):
+                return
+            if self.before_send is not None:
+                await self.before_send()
+            await db.insert_batch([MirrorMessage(msg.id, chat, msg.id + 900, target[chat])])
+            sends.append((chat, msg.id, clock.now))
+
+    monkeypatch.setattr(past_mode, "EventProcessor", Proc)
+    clock = clock or _VirtualTime(monkeypatch)
+    start = clock.now
+    client = _DripClient([_msg(i) for i in range(1, posts + 1)])
+    account = past_mode.AccountPace()
+
+    def drip(src, tgt, interval, key):
+        mapping = {src: {tgt: [_cfg(PastModeConfig(drip_interval=interval, full_history=True))]}}
+        return past_mode.drip_history(client, db, _LOG, chat_mapping=mapping, key=key, account=account)
+
+    async def both():  # B's first: registered on the account before A posts
+        await asyncio.gather(drip(_B_SRC, _B_TGT, b_interval, "b"), drip(SRC, TGT, a_interval, "a"))
+
+    clock.run(both())
+    assert account.projects == 0  # both over: neither's pace the account's any more
+    return [(chat, mid, when - start) for chat, mid, when in sends]
+
+
+def _gaps(times):
+    return [b - a for a, b in zip(times, times[1:], strict=False)]
+
+
+def test_the_projects_on_one_account_post_at_the_fastest_of_their_paces(monkeypatch):
+    """Regression: hosted in one process, each project dripped at its own pace —
+    two at a post a minute sent the account two a minute. Now the account posts
+    at most at the fastest pace of them, each project still at its own: a slow
+    one doesn't hold back a fast one."""
+    sends = _two_projects(monkeypatch, 60, 3600)
+    assert min(_gaps([when for _, _, when in sends])) >= 60
+    b = [when for chat, _, when in sends if chat == _B_SRC]
+    assert min(_gaps(b)) >= 3600
+    a = [when for chat, _, when in sends if chat == SRC]
+    assert len(a) == 5 and a[-1] < 600  # not an hour between A's posts for B's
+
+
+def test_what_a_project_doesnt_send_doesnt_wait_for_the_account(monkeypatch):
+    """Posts its filters drop (or copied already) cost nothing — another
+    project's posts on the account meanwhile or not: the account's turn is
+    waited for only by a post about to go."""
+    sends = _two_projects(monkeypatch, 60, 60, a_filters={1, 2, 3, 4})
+    assert [(mid, when) for chat, mid, when in sends if chat == SRC] == [(5, 60)]
+
+
+def test_the_accounts_pace_is_the_projects_dripping_now():
+    """Regression: a fast project's pace stayed the account's after its drip
+    was over — the slow ones left posted together at it, faster than any of
+    them. And its estimate: by the projects (their posts take turns on the
+    account), not by their pairs (a project's take turns within it)."""
+    account = past_mode.AccountPace()
+    for interval in (60, 3600, 3600):
+        account.join(interval, None)
+    assert (account.gap, account.projects) == (60, 3)
+    account.leave(60)
+    assert (account.gap, account.projects) == (3600, 2)
+
+
+def test_a_drip_stopped_before_its_first_post_leaves_the_accounts_pace(monkeypatch):
+    """The mirror stopped while a drip waits out its last post's interval (up
+    to a day): the other projects' pace isn't its any more."""
+    _drip_mapping(monkeypatch)
+
+    async def stopped(*a, **kw):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(past_mode, "_wait_rest", stopped)
+    account = past_mode.AccountPace()
+    with pytest.raises(asyncio.CancelledError):
+        run(past_mode.drip_history(_NO_POSTS, run(InMemoryDatabase()), _LOG, account=account))
+    assert account.projects == 0
+
+
+def test_the_projects_on_one_account_at_one_pace_take_turns(monkeypatch, caplog):
+    with caplog.at_level(logging.INFO, logger=past_mode.drip_logger("a")):
+        sends = _two_projects(monkeypatch, 60, 60, posts=3)
+    assert [chat for chat, _, _ in sends] == [_B_SRC, SRC] * 3
+    assert _gaps([when for _, _, when in sends]) == [60] * 5
+    # A's estimate counts B's turns on the account too: 3 posts, every 2 min at most
+    assert "at most ≈6min (one post every 1min, 1 other project(s) on the account" in caplog.text
+
+
+def test_a_restart_waits_out_the_accounts_last_post_from_another_project(monkeypatch):
+    """B posted 10 s before the restart; A, with nothing sent yet, still waits
+    the account's pace out after it."""
+    db, clock = run(InMemoryDatabase()), _VirtualTime(monkeypatch)
+    run(db.set_drip_sent(_B_SRC, _B_TGT, clock.now - 10))
+    sends = _two_projects(monkeypatch, 60, 60, db=db, posts=1, clock=clock)
+    assert sends[0][0] == SRC and sends[0][2] >= 50
+    assert _gaps([when for _, _, when in sends]) == [60]
 
 
 def test_a_drip_leaves_to_the_live_mirror_what_came_after_the_mirrors_start(monkeypatch):
@@ -516,7 +695,8 @@ def test_a_file_telegram_wont_serve_gives_the_turn_away_meanwhile(monkeypatch):
     turns = past_mode._Turns(2)
     free_while_waiting = []
 
-    async def direction(client, db, src, tgt, cfgs, logger, total=None, turns=None, max_id=0, live=None):
+    async def direction(client, db, src, tgt, cfgs, logger, total=None, turns=None, max_id=0, live=None,
+                        chat_mapping=None):
         await turns.take((src, tgt))
         if not free_while_waiting:
             raise MediaDownloadError("t.me/c/1/5: exhausted", message_id=5)
@@ -540,7 +720,8 @@ def test_a_network_blip_mid_pass_is_retried_from_the_checkpoint(monkeypatch, fai
     turns = past_mode._Turns(2)
     calls, free_while_waiting = [], []
 
-    async def direction(client, db, src, tgt, cfgs, logger, total=None, turns=None, max_id=0, live=None):
+    async def direction(client, db, src, tgt, cfgs, logger, total=None, turns=None, max_id=0, live=None,
+                        chat_mapping=None):
         await turns.take((src, tgt))
         calls.append(True)
         if len(calls) <= fails:
@@ -757,7 +938,7 @@ def test_a_last_n_scan_leaves_the_turn_to_the_other_pairs(monkeypatch):
     class Client(_DripClient):
         def iter_messages(self, entity, limit=None, **kw):
             if limit is not None:  # the scan
-                free_while_scanning.append(not turns._lock.locked() and turns.scan.locked())
+                free_while_scanning.append(not turns._lock.locked() and turns.account.scan.locked())
             return super().iter_messages(entity, limit=limit, **kw)
 
     _, sent, _, _ = _replay(monkeypatch, Client([_msg(i) for i in (1, 2, 3)]), _drip(last_n=1), turns=turns)
@@ -822,7 +1003,8 @@ def test_telethons_spent_retries_mid_pass_are_waited_out_too(monkeypatch):
     turns = past_mode._Turns(2)
     calls, waits = [], []
 
-    async def direction(client, db, src, tgt, cfgs, logger, total=None, turns=None, max_id=0, live=None):
+    async def direction(client, db, src, tgt, cfgs, logger, total=None, turns=None, max_id=0, live=None,
+                        chat_mapping=None):
         await turns.take((src, tgt))
         calls.append(True)
         if len(calls) == 1:
@@ -843,7 +1025,8 @@ def test_a_bug_mid_pass_is_not_retried(monkeypatch):
     """Any other ValueError is a real bug: raised at once, as before."""
     turns = past_mode._Turns(2)
 
-    async def direction(client, db, src, tgt, cfgs, logger, total=None, turns=None, max_id=0, live=None):
+    async def direction(client, db, src, tgt, cfgs, logger, total=None, turns=None, max_id=0, live=None,
+                        chat_mapping=None):
         raise ValueError("a bug")
 
     monkeypatch.setattr(past_mode, "_replay_direction", direction)

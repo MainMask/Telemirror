@@ -40,6 +40,13 @@ DRIP_STOPPED = "drip stopped, the live mirror goes on"
 _PAIRS_DONE = re.compile(r"(\d+)/(\d+) pair\(s\) done")
 
 
+def _lines_of(tag: str) -> str:
+    """The journal lines of the mirror's loggers (``telemirror.live``): the
+    host's own (``tag`` ""), a hosted project's ``telemirror@<key>`` /
+    ``past_mode@<key>`` (``tag`` "@<key>")."""
+    return rf"\]:(telemirror|past_mode){tag}: "
+
+
 def mask(text: str) -> str:
     return text.replace(settings.BOT_TOKEN, "***") if settings.BOT_TOKEN else text
 
@@ -50,12 +57,22 @@ def state_text(project: Project, unit: str, st: Optional[UnitState]) -> str:
     return f"{texts.state_icon(active)} {state}"
 
 
-async def last_progress(sysd: Systemd, unit: str, st: Optional[UnitState]) -> str:
-    """The last progress line of the unit's current run ("" — none, or not running)."""
+async def last_progress(sysd: Systemd, unit: str, st: Optional[UnitState],
+                        project: Optional[Project] = None) -> str:
+    """The last progress line of the unit's current run ("" — none, or not
+    running). ``project``'s live mirror (a drip): its lines only, from the
+    journal of the process mirroring it — maybe another project's (``status.host_of``)."""
+    grep = _PROGRESS_GREP
+    if project is not None and unit == project.live_unit:
+        host = status.host_of(project)
+        tag = "" if host.key == project.key else f"@{project.key}"
+        grep = _lines_of(tag) + rf".*({_PROGRESS_GREP})"
+        if host.key != project.key:
+            unit, st = host.live_unit, await status.unit_state(sysd, host.live_unit)
     if st is None or not st.running or not st.invocation:
         return ""
     try:
-        return await sysd.journal(unit, 1, st.invocation, _PROGRESS_GREP)
+        return await sysd.journal(unit, 1, st.invocation, grep)
     except SystemdError:
         return ""
 
@@ -85,22 +102,28 @@ def drip_kind(line: str) -> Tuple[str, str]:
     return "", f"{m[1]} из {m[2]}" if m else ""
 
 
-async def drip_state(sysd: Systemd, unit: str, st: Optional[UnitState]) -> Tuple[str, str]:
-    """`drip_kind` of the unit's current run."""
-    return drip_kind(await last_progress(sysd, unit, st))
+async def drip_state(sysd: Systemd, project: Project, st: Optional[UnitState]) -> Tuple[str, str]:
+    """`drip_kind` of the project's live mirror's current run (``st``: its state)."""
+    return drip_kind(await last_progress(sysd, project.live_unit, st, project))
 
 
 def pause_text(holders: list, mirror: bool = False) -> str:
-    """What starting will stop, for a confirmation ("" — nothing): ``mirror``
-    — a mirror replaces them (turned off), else they're paused for a run."""
-    if not holders:
-        return ""
-    names = "\n".join(f"• {esc(unit_label(p, u))}" for p, u in holders)
-    after = (
-        "Это будет выключено: с одного аккаунта одновременно работает одно зеркало."
-        if mirror else "Это будет приостановлено и запустится снова, когда закончится."
-    )
-    return f"\n\nС этого же аккаунта сейчас работает:\n{names}\n{after}"
+    """What starting touches on the session, for a confirmation ("" — nothing):
+    for a run every holder is paused; for a ``mirror`` the runs are stopped,
+    the other mirrors restarted (they run together with it — ``turns``)."""
+    def names(items: list) -> str:
+        return "\n".join(f"• {esc(unit_label(p, u))}" for p, u in items)
+
+    if not mirror:
+        return (f"\n\nС этого же аккаунта сейчас работает:\n{names(holders)}\n"
+                "Это будет приостановлено и запустится снова, когда закончится.") if holders else ""
+    runs = [(p, u) for p, u in holders if u != p.live_unit]
+    lives = [(p, u) for p, u in holders if u == p.live_unit]
+    text = f"\n\nС этого же аккаунта сейчас работает:\n{names(runs)}\nЭто будет остановлено." if runs else ""
+    if lives:
+        text += (f"\n\nЗеркала этого же аккаунта работают вместе с ним — они перезапустятся, копирование "
+                 f"приостановится на несколько секунд:\n{names(lives)}")
+    return text
 
 
 async def can_start(callback: CallbackQuery, sysd: Systemd, runtime: Runtime, project: Project,
@@ -183,20 +206,36 @@ async def do_stop(callback: CallbackQuery, action: dict, state: FSMContext, proj
         except SystemdError as e:
             await stale_tap(callback, texts.systemd_error(e))
             return
+        if unit == project.live_unit:  # the session's mirror process stops mirroring it
+            try:
+                await turns.reload(sysd, project)
+            except SystemdError as e:  # it is off all the same
+                logger.warning("panel: reloading the mirrors of %s failed: %s", project.session, e)
         await callback.answer(texts.COMMAND_SENT)
     await open_screen(NavCB.unpack(action["back"]), message_of(callback), True, deps,
                       note=RESTARTING if restart else STOPPING)
 
 
-async def journal_text(sysd: Systemd, unit: str, st: Optional[UnitState]) -> str:
-    """The unit's last run in the journal ("" — systemd knows nothing of it)."""
+async def journal_text(sysd: Systemd, unit: str, st: Optional[UnitState], grep: str = "",
+                       where: str = "") -> str:
+    """The unit's last run in the journal ("" — systemd knows nothing of it);
+    ``grep``: only those lines, ``where``: whose run it is, said in the heading."""
     if st is None:
         return ""
     try:
-        raw = await sysd.journal(unit, settings.JOURNAL_LINES, st.invocation)
+        raw = await sysd.journal(unit, settings.JOURNAL_LINES, st.invocation, grep)
     except SystemdError as e:
         raw = str(e)
     raw = mask(raw)[-settings.JOURNAL_MAX_CHARS:]
-    return (f"<b>Журнал последнего запуска</b> (последние {settings.JOURNAL_LINES} строк, технические "
+    return (f"<b>Журнал последнего запуска{where}</b> (последние {settings.JOURNAL_LINES} строк, технические "
             f"подробности):\n<pre>{esc(raw)}</pre>"
             if raw else "<i>Журнал пуст.</i>")
+
+
+async def hosted_journal_text(sysd: Systemd, project: Project, host: Project) -> str:
+    """``project``'s lines in the journal of ``host``'s mirror — the process
+    mirroring it (``status.host_of``): its loggers ``telemirror@<key>`` /
+    ``past_mode@<key>`` (``telemirror.live``)."""
+    st = await status.unit_state(sysd, host.live_unit)
+    return await journal_text(sysd, host.live_unit, st, _lines_of(f"@{project.key}"),
+                              f" общего процесса аккаунта ({esc(texts.project_label(host))})")

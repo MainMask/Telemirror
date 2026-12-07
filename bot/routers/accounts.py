@@ -5,6 +5,7 @@ project being created, "<key>" — that project's account, "" — just the list)
 """
 
 import asyncio
+import dataclasses
 import logging
 import os
 import re
@@ -17,7 +18,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 from telethon import errors
 
-from bot import pending, settings, status, texts
+from bot import configstore, pending, settings, status, texts, turns
 from bot.callbacks import ChoiceCB, NavCB
 from bot.keyboards.common import button, choice_kb, paged_rows, pages
 from bot.registry import ROW_ACCOUNT, SCREENS, TITLES, YES_DELETE, title
@@ -35,6 +36,7 @@ from bot.routers._common import (
 from bot.screens import open_screen, show, view
 from bot.sessions import account_label, session_files, users_of
 from bot.states import Input, Login, NewProject, UploadSession, leave_form
+from bot.systemd import SystemdError
 from bot.texts import esc, head, project_label
 from telemirror import projects
 from telemirror.misc import session_import
@@ -67,7 +69,8 @@ async def accounts_view(message: Message, edit: bool, nav: NavCB, *, note: str =
             "публикует в ваших каналах. Войдите по номеру или загрузите файл входа.") if not paths else (
         f"Аккаунтов: <b>{len(paths)}</b>."
     )
-    more = "Проекты с одним аккаунтом работают по очереди, с разными — одновременно." if paths else ""
+    more = ("Зеркала проектов с одним аккаунтом работают вместе, через одно подключение; копирование "
+            "истории и инструменты — по очереди.") if paths else ""
     own = paged_rows(items, page, settings.PAGE_SIZE, lambda pg: NavCB(s="acc", pg=pg))
     await show(message, edit, "acc", body=body, more=more, note=note, own=own, pg=page)
 
@@ -131,6 +134,18 @@ async def do_delete(callback: CallbackQuery, action: dict, deps: dict, **_) -> N
 # ── where a new session goes (then) ─────────────────────────────────────────
 
 
+def _shared_pair_on(project: projects.Project, path: str) -> Optional[str]:
+    """``configstore.shared_pair`` of ``project`` moved to the session ``path``."""
+    try:
+        text = project.config_path.read_text(encoding="utf-8")
+    except OSError:  # no config: nothing to copy twice
+        return None
+    try:
+        return configstore.shared_pair(dataclasses.replace(project, session=path), text)
+    except Exception:  # noqa: BLE001 - a hand-broken config: its own save refuses it
+        return None
+
+
 async def session_ready(message: Message, state: FSMContext, path: str, note: str, deps: dict) -> None:
     """A session was saved or picked: give it to whoever asked (FSM data
     ``then``) — the project being created, a project's 👤 Аккаунт, the list."""
@@ -145,8 +160,17 @@ async def session_ready(message: Message, state: FSMContext, path: str, note: st
             f"{note}✅ Проект {esc(project_label(project))} создан. Теперь добавьте направления: "
             f"{SCREENS['dirs'].title} → {title('dir_add')}."))
     elif then:
-        if status.find(then) is not None:  # else open_screen says it's gone
+        old = status.find(then)  # None: open_screen says it's gone
+        if old is not None and old.session != path and (pair := _shared_pair_on(old, path)):
+            note += f"Аккаунт проекта не изменён. {texts.config_error('shared_pair', pair)}"
+        elif old is not None:
             projects.update_project(then, session=path)
+            sysd = deps["sysd"]
+            if sysd.available and old.session != path:
+                try:  # the old session's mirror process stops mirroring it
+                    await turns.reload(sysd, old)
+                except SystemdError as e:
+                    logger.warning("panel: reloading the mirrors of %s failed: %s", old.session, e)
             note += f"✅ Аккаунт проекта: {esc(account_label(path))}. Перезапустите зеркало, чтобы он заработал."
         await open_screen(NavCB(s="mng", p=then), message, False, deps, note=note)
     else:

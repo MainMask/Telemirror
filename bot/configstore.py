@@ -26,7 +26,7 @@ from ruamel.yaml.util import load_yaml_guess_indent
 
 from bot import settings
 from bot.configparse import ConfigError
-from telemirror.projects import REPO_DIR, Project, atomic_write_text
+from telemirror.projects import REPO_DIR, Project, atomic_write_text, sharing_session
 
 
 @dataclass(frozen=True)
@@ -126,6 +126,39 @@ async def validate(project: Project, text: str) -> Optional[str]:
 Validator = Callable[[Project, str], Any]  # async (project, text) -> Optional[str]
 
 
+def _pairs(text: str) -> set:
+    """(source chat, target chat) of a config's directions — topics aside."""
+    data = pyyaml.safe_load(text) or {}
+    return {
+        (int(str(src).split("#", 1)[0]), int(str(dst).split("#", 1)[0]))
+        for d in data.get("directions") or [] if isinstance(d, dict)
+        for src in d.get("from") or [] for dst in d.get("to") or []
+    }
+
+
+def shared_pair(project: Project, text: str, old_text: str = "") -> Optional[str]:
+    """A (source, target) pair ``text`` copies that another project on the same
+    session copies too ("source → target · project"), None if none: their
+    mirrors run in one process (``telemirror.live``), which leaves such a pair
+    out. Only the pairs ``old_text`` (the config so far) hasn't: one shared
+    already stays fixable bit by bit. A config that doesn't read is skipped —
+    its own save refuses it."""
+    try:
+        before = _pairs(old_text)
+    except Exception:  # noqa: BLE001 - a hand-broken config so far: every pair is new
+        before = set()
+    mine = _pairs(text) - before
+    for other in sharing_session(project):
+        try:
+            both = mine & _pairs(other.config_path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001 - missing / hand-broken
+            continue
+        if both:
+            source, target = sorted(both)[0]
+            return f"{source} → {target} · {other.icon} {other.name}"
+    return None
+
+
 def backup_path(project: Project) -> Path:
     return project.config_path.with_suffix(project.config_path.suffix + ".bak")
 
@@ -161,6 +194,8 @@ class ConfigStore:
         error = await self._validate(project, new_text)
         if error:
             raise ConfigError("invalid", error)
+        if pair := shared_pair(project, new_text, old_text):
+            raise ConfigError("shared_pair", pair)
         path = project.config_path
         if sha(path.read_text(encoding="utf-8")) != expected_sha:
             raise ConfigError("changed_on_disk")

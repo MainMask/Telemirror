@@ -3,6 +3,7 @@ was under way at that moment isn't lost — a post cut off by the stop is in the
 not-copied list, a ban's notice reaches the admins."""
 
 import asyncio
+from types import SimpleNamespace
 import logging
 
 import pytest
@@ -31,6 +32,8 @@ class _Client:
         self._live = live
         self._connected = False
         self.tasks = set()
+        self.reconnecting = False  # its transport down: Telethon still "connected"
+        self._sender = SimpleNamespace(_transport_connected=lambda: self._connected and not self.reconnecting)
 
     def is_connected(self):
         return self._connected

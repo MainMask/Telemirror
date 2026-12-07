@@ -33,25 +33,6 @@ def test_collect_recipient_ids_dedups():
     assert restrict_saving.collect_recipient_ids(mapping) == {recip_a, recip_b}
 
 
-def test_course_recipient_ids_reads_to_targets(tmp_path):
-    cfg = tmp_path / "courses.yml"
-    cfg.write_text(
-        "directions:\n"
-        "- from: ['-100111#1']\n"
-        "  to: ['-100222#5']\n"
-        "- from: ['-100111#2']\n"
-        "  to: ['-100222#6']\n"       # same recipient, another topic
-        "- from: ['-100333']\n"
-        "  to: ['-100444']\n",
-        encoding="utf-8",
-    )
-    assert restrict_saving.course_recipient_ids(cfg) == {-100222, -100444}
-
-
-def test_course_recipient_ids_missing_file(tmp_path):
-    assert restrict_saving.course_recipient_ids(tmp_path / "nope.yml") == set()
-
-
 class _FakeClient:
     def __init__(self, entities):
         self._entities = {e.id: e for e in entities}  # id -> entity
@@ -94,7 +75,6 @@ def _patch_client(monkeypatch, client):
     monkeypatch.setattr(
         restrict_saving, "CHAT_MAPPING", {-1: {e.id: [_cfg()] for e in client._entities.values()}}
     )
-    monkeypatch.setattr(restrict_saving, "course_recipient_ids", lambda *_a: set())
 
 
 def _entity(cid, restricted):
@@ -152,12 +132,3 @@ def test_run_without_yes_still_prompts_and_can_cancel(monkeypatch):
     run(restrict_saving._run(logging.getLogger("t"), dry_run=False))
 
     assert len(prompts) == 1 and client.toggled == []
-
-
-def test_a_project_run_touches_only_its_own_recipients(monkeypatch):
-    """Under TELEMIRROR_PROJECT (the panel's task unit) the hard-coded course
-    config must not leak into another project's run."""
-    monkeypatch.setattr(restrict_saving, "course_recipient_ids", lambda *_a: {-100999})
-    mapping = {-100111: {-100222: []}}
-    assert restrict_saving.recipient_ids_of_run(mapping, "news") == {-100222}
-    assert restrict_saving.recipient_ids_of_run(mapping, None) == {-100222, -100999}

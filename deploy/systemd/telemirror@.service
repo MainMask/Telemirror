@@ -4,9 +4,10 @@ Documentation=https://github.com/MainMask/Telemirror
 After=network-online.target postgresql.service
 Wants=network-online.target
 # The project's history replay and maintenance tasks use its session — they
-# can't run at the same time. Projects sharing one session file run in turn:
-# the control panel pauses the other one, and the session lock
-# (telemirror/misc/session_lock.py) refuses a second process on that session.
+# can't run at the same time. Projects sharing one session file share one
+# process: the mirror holding the session lock (telemirror/misc/session_lock.py)
+# mirrors every project on it that is turned on; the others' units wait for the
+# lock (up, answering the health check) and take over when the host stops.
 Conflicts=telemirror-past@%i.service telemirror-task@%i.service
 # A broken deploy must not hammer Telegram forever (risk of an account ban).
 # Transient network/Telegram failures are survived by the process itself

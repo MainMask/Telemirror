@@ -5,8 +5,9 @@ set of systemd units (``telemirror@<key>``, ``telemirror-past@<key>``,
     projects/<key>/project.yml        name, icon, session, config, port
     projects/<key>/mirror.config.yml  a new project's config (default location)
 
-Projects may share a session file; they then run in turn (one process per
-session — see ``telemirror.misc.session_lock``).
+Projects may share a session file (one process per session — see
+``telemirror.misc.session_lock``): their live mirrors run together in one
+process (``telemirror.live``); a history replay or a task runs alone on it.
 """
 
 import json
@@ -108,6 +109,22 @@ def requests_dir(key: str) -> Path:
     """The panel's requests to the live mirror: one file per request (a post
     to copy again, ``all``, ``clear``) — the mirror handles and removes them."""
     return PROJECTS_DIR / key / "requests"
+
+
+def live_seen_path(key: str) -> Path:
+    """When the project's live mirror was last seen up, by source
+    (``{"<chat id>": unix time}``, every sink tick and at its stop) — its next
+    start copies what each source got since (``Mirroring``'s catch-up)."""
+    return PROJECTS_DIR / key / "live_seen.json"
+
+
+def load_live_seen(key: str) -> Dict[int, float]:
+    """{source: unix time}; empty when the mirror never ran (or the file is broken)."""
+    try:
+        data = json.loads(live_seen_path(key).read_text(encoding="utf-8"))
+        return {int(source): float(at) for source, at in data.items()}
+    except (OSError, ValueError, AttributeError, TypeError):
+        return {}
 
 
 def stats_path(key: str) -> Path:
@@ -261,7 +278,7 @@ def delete_project(key: str) -> Path:
 
 
 def sharing_session(project: Project) -> List[Project]:
-    """Other projects on the same session file — they can only run in turn."""
+    """Other projects on the same session file — their mirrors share one process."""
     mine = project.session_path.resolve()
     return [
         p for p in list_projects()

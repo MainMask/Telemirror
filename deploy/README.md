@@ -8,9 +8,13 @@ A **project** is an independent mirror: `projects/<key>/project.yml` names its
 session (`sessions/*.jsession`), its mirror config and its health port. Every
 unit is a template instantiated per project (`%i` = the project key); the
 control panel creates projects, accounts and directions, and starts/stops the
-units. Projects on one session file run in turn (one process per session —
-`telemirror/misc/session_lock.py`; the panel pauses the other one and brings it
-back).
+units. One process per session file (`telemirror/misc/session_lock.py`): the
+live mirrors of the projects on one session run together — the one holding the
+session's lock mirrors every project on it turned on in the panel, the others'
+units wait for the lock and take over if it stops. A history replay or a task
+has the session to itself: the panel pauses the mirrors and brings them back.
+Start mirrors from the panel (▶️): a unit started by hand with `systemctl` but
+not turned on there is only mirrored once it hosts the session itself.
 
 ## What's inside
 
@@ -29,7 +33,7 @@ back).
 | `systemd/telemirror-backup.{timer,service}` | Sundays 05:00: the backup (database, sessions, projects) to the panel's admins (`python -m telemirror.backup`) |
 | `systemd/telemirror-bot.service` | the Telegram control panel bot (`python -m bot`) |
 | `systemd/journald.conf.d/telemirror.conf` | `SystemMaxUse=500M` — the journal won't fill up `/var` |
-| `polkit/50-telemirror.rules` | lets the `telemirror` user start/stop/restart our units — nothing else |
+| `polkit/50-telemirror.rules` | lets the `telemirror` user start/stop/restart (and reset-failed) our units — nothing else |
 | `cron.d/telemirror-tmp` | hourly cleanup of orphaned `/tmp/telemirror-tmp-*` files |
 
 ## Requirements
@@ -125,7 +129,7 @@ Reads the project's config (`project.yml` → `config`). Resyncs against the
 | Update dispatch itself is stuck (RPC still alive) | indistinguishable from a genuinely quiet feed → no auto-restart; after 2h with no update at all — a `warning` to the panel's admins |
 | Fast crash-loop (<~4 min/iteration) | 15 crashes in an hour → `failed` → `OnFailure=telemirror-alert@` to the admins, the service stays down until `systemctl reset-failed && systemctl start` |
 | Slow crash-loop / stuck non-`active` | `telemirror-health.timer` (10 min): alerts on ≥3 restarts in the interval, or stuck in a transitional state (not `active`/`inactive`/`failed`) twice in a row; `failed` itself is `OnFailure=`'s alert |
-| Session already in use by another process | the session lock refuses the start (`Session … is in use by …`) instead of splitting updates with it — stop the other one, or let the panel run them in turn |
+| Session already in use by another process | the session lock refuses the start (`Session … is in use by …`) instead of splitting updates with it — stop the other one; mirrors of one session wait for it on their own |
 | Account ban / session revoked | falls into the crash-loop path above → alert; fix: a new sign-in in the bot (⚙️ Настройки → 👤 Аккаунты → 🔑 Войти по номеру), then the project's ⚙️ Настройки проекта → 👤 Аккаунт |
 | Slow memory leak | `telemirror-restart.timer` — a clean restart at 04:00 |
 
@@ -177,7 +181,8 @@ journalctl -u telemirror-bot.service -f
   (`StartLimitBurst`), `OnFailure=telemirror-alert@` reports it.
 - Runs as the `telemirror` user, like the mirrors. It calls `systemctl` only for
   the units of existing projects and the three timers (no user input in argv);
-  polkit (`50-telemirror.rules`) lets it start/stop/restart exactly those, and
+  polkit (`50-telemirror.rules`) lets it start/stop/restart exactly those (and
+  reset-failed before a restart: its restarts don't use up `StartLimitBurst`), and
   `systemd-journal` (`SupplementaryGroups=`) lets it read their journal.
 - Notifications: the panel polls `systemctl show` every 30 s and messages the
   admins about finished/failed runs and mirror crashes, and resumes paused

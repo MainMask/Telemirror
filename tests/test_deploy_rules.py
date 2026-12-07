@@ -40,9 +40,9 @@ def test_polkit_lets_the_panel_drive_its_units_and_timers_only():
 
 
 def test_polkit_allows_the_verbs_the_panel_uses_and_no_other():
-    allowed = set(re.findall(r'verb == "(\w+)"', RULES))
-    used = set(re.findall(r'self\._control\("(\w+)"', (REPO / "bot" / "systemd.py").read_text(encoding="utf-8")))
-    assert allowed == used == {"start", "stop", "restart"}
+    allowed = set(re.findall(r'verb == "([\w-]+)"', RULES))
+    used = set(re.findall(r'self\._control\("([\w-]+)"', (REPO / "bot" / "systemd.py").read_text(encoding="utf-8")))
+    assert allowed == used == {"start", "stop", "restart", "reset-failed"}
 
 
 def test_autostart_starts_live_mirrors_and_timers_only():

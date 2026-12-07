@@ -1,5 +1,7 @@
 """systemctl/journalctl adapter: parsing and the unit whitelist (no real systemd)."""
 
+import logging
+
 import pytest
 
 from bot.systemd import Systemd, SystemdError, parse_show
@@ -68,9 +70,10 @@ def test_commands_use_no_block_and_whitelist(demo):
     run(sd.show(demo.past_unit))
     run(sd.journal(demo.task_unit, 15, invocation="abc", grep=r"\[Progress\]"))
     run(sd.show("telemirror-health.timer"))
-    assert rec.calls[0] == ["systemctl", "--no-block", "restart", "telemirror@demo.service"]
-    assert rec.calls[1][:4] == ["systemctl", "show", "telemirror-past@demo.service", "--timestamp=unix"]
-    assert rec.calls[2] == [
+    assert rec.calls[0] == ["systemctl", "--no-block", "reset-failed", "telemirror@demo.service"]
+    assert rec.calls[1] == ["systemctl", "--no-block", "restart", "telemirror@demo.service"]
+    assert rec.calls[2][:4] == ["systemctl", "show", "telemirror-past@demo.service", "--timestamp=unix"]
+    assert rec.calls[3] == [
         "journalctl", "-u", "telemirror-task@demo.service", "-n", "15", "--no-pager",
         "-o", "cat", "_SYSTEMD_INVOCATION_ID=abc", "--grep", r"\[Progress\]",
     ]
@@ -80,6 +83,35 @@ def test_commands_use_no_block_and_whitelist(demo):
         run(sd.stop("telemirror@other.service"))  # no such project
     with pytest.raises(ValueError):
         run(sd.journal("telemirror@demo.service; rm -rf /", 1))
+
+
+def test_a_restart_resets_the_start_limit_and_goes_on_when_it_cant(demo):
+    """The panel's restarts count towards StartLimitBurst: reset first, or a
+    session's mirrors restarted on every change end up failed. A unit no longer
+    loaded can't be reset — and has nothing to reset: restarted all the same."""
+    calls = []
+
+    async def not_loaded(argv):
+        calls.append(argv[2])
+        return (1, "Unit not loaded.") if argv[2] == "reset-failed" else (0, "")
+
+    run(Systemd(runner=not_loaded).restart(demo.live_unit))
+    assert calls == ["reset-failed", "restart"]
+
+
+def test_a_refused_reset_is_said_and_the_restart_goes_on(demo, caplog):
+    """polkit's rule not reinstalled (deploy/bootstrap.sh): the restarts count
+    again — said in the panel's journal, not silently."""
+    calls = []
+
+    async def refused(argv):
+        calls.append(argv[2])
+        return (1, "Access denied") if argv[2] == "reset-failed" else (0, "")
+
+    with caplog.at_level(logging.WARNING):
+        run(Systemd(runner=refused).restart(demo.live_unit))
+    assert calls == ["reset-failed", "restart"]
+    assert "reset-failed telemirror@demo.service failed" in caplog.text and "Access denied" in caplog.text
 
 
 def test_errors_surface(demo):

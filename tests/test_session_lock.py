@@ -71,3 +71,17 @@ def test_locking_twice_in_one_process_is_fine(tmp_path):
     session = str(tmp_path / "a.jsession")
     session_lock.lock_session(session)
     session_lock.lock_session(session)
+
+
+def test_the_lock_says_when_its_holder_read_its_config(tmp_path):
+    """Before the wait for the session (up to WAIT_SEC): the panel's «not
+    applied yet» is counted from it — floored, never later than it was."""
+    import os
+
+    session = str(tmp_path / "a.jsession")
+    session_lock.lock_session(session, owner="telemirror@a.service", config_read=1_700_000_000.9)
+    try:
+        text = Path(f"{session}.lock").read_text()
+        assert text.startswith(f"pid {os.getpid()} telemirror@a.service config-read 1700000000: ")
+    finally:
+        os.close(session_lock._held.pop(f"{session}.lock"))

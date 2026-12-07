@@ -78,6 +78,12 @@ WATCHDOG_PROBE_TIMEOUT_SEC = 30
 WATCHDOG_PROBE_FAIL_STREAK = 3
 
 
+def transport_up(client: TelegramClient) -> bool:
+    """Connected right now. ``is_connected()`` alone stays True while Telethon
+    reconnects (it says the user asked to connect): its sender's transport tells."""
+    return client.is_connected() and client._sender._transport_connected()
+
+
 def connection_probe(
     client: TelegramClient,
     log: logging.Logger,

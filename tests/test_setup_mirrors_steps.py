@@ -10,7 +10,7 @@ from telemirror.tasks import setup_mirrors as sm
 from tests.conftest import run
 
 DONOR_ID, RECIP_ID = -1001111, -1002222
-DONOR_TITLE, RECIP_TITLE = "CRYPTO ANGEL 🏴‍☠️ DÈ SKLAD", "CRYPTO ANGEL ⚜️ Цитадель"
+DONOR_TITLE, RECIP_TITLE = "CRYPTO ANGEL 🏴‍☠️ DÈ SKLAD", "CRYPTO ANGEL 🍀 Polyrate"
 
 
 def _entity(chat_id, title, forum):
@@ -39,7 +39,6 @@ def _wire(monkeypatch, tmp_path, directions=None):
     if directions is not None:
         config.write_text(yaml.safe_dump({"directions": directions}), encoding="utf-8")
     monkeypatch.setattr(sm, "CONFIG_PATH", config)
-    monkeypatch.setattr(sm, "COURSES_CONFIG_PATH", tmp_path / "courses.yml")
     monkeypatch.setattr(sm, "full_id", lambda e: e.chat_id)
 
     async def no_sleep(*_a):

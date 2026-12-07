@@ -387,7 +387,7 @@ def test_replay_with_retry_skips_stuck_message_after_limit(monkeypatch, drip, un
     async def fake_sleep(seconds):
         pass
 
-    async def fake_notify(src, mid, unit, log):
+    async def fake_notify(src, mid, unit, log, key=None):
         notified.append((mid, unit))
 
     monkeypatch.setattr(past_mode.asyncio, "sleep", fake_sleep)

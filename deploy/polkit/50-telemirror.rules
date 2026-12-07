@@ -1,6 +1,7 @@
 // Installed by deploy/bootstrap.sh into /etc/polkit-1/rules.d/.
 // The panel runs as the telemirror user and drives systemd itself: it may
-// start / stop / restart a project's units and the three timers — nothing else.
+// start / stop / restart (and reset-failed before it) a project's units and the
+// three timers — nothing else.
 // Turning a unit on for boot is projects/autostart.list (telemirror-autostart.service),
 // not `systemctl enable`: polkit can't limit that right to these units.
 polkit.addRule(function (action, subject) {
@@ -11,7 +12,7 @@ polkit.addRule(function (action, subject) {
     var verb = action.lookup("verb") || "";
     var ours = /^telemirror(-past|-task)?@[a-z0-9-]+\.service$/.test(unit)
         || /^telemirror-(health|restart|report)\.timer$/.test(unit);
-    if (ours && (verb == "start" || verb == "stop" || verb == "restart")) {
+    if (ours && (verb == "start" || verb == "stop" || verb == "restart" || verb == "reset-failed")) {
         return polkit.Result.YES;
     }
     return polkit.Result.NOT_HANDLED;

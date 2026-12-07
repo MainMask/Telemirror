@@ -5,8 +5,10 @@ import logging
 import re
 import time
 from collections import Counter
+from datetime import datetime, timezone
 from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator, Awaitable, Callable, Coroutine, Dict, List, Optional, Set, Tuple
+from contextvars import ContextVar
+from typing import Any, AsyncIterator, Awaitable, Callable, Coroutine, Dict, List, Optional, Sequence, Set, Tuple
 
 from telethon import TelegramClient, errors, events, utils
 from telethon.tl import types
@@ -44,7 +46,7 @@ from telemirror.failed import ALL, CLEAR, take_requests
 from telemirror.notify import BotNotifier
 from telemirror.outcomes import OutcomeSink, Outcomes
 from telemirror.outcomes import current as current_outcomes
-from telemirror.projects import save_chat_names
+from telemirror.projects import live_seen_path, load_live_seen, save_chat_names, write_json
 from telemirror.sink import LiveSink
 from telemirror.storage import Database, MirrorMessage
 
@@ -128,6 +130,16 @@ def _keep_filter_uploads(
     ]
 
 
+# Set while a caller sends a post again after a flood (the catch-up): the
+# flood isn't recorded as the post's failure (``EventProcessor._recording``).
+_floods_retried: ContextVar[bool] = ContextVar("telemirror_floods_retried", default=False)
+
+
+class SendLater(Exception):
+    """Raised by an ``EventProcessor``'s ``before_send``: the post isn't to go
+    now — its fan-out ends, nothing sent, and its caller tries it again later."""
+
+
 class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
     def __init__(
         self: "EventProcessor",
@@ -138,6 +150,7 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
         strict_media_errors: bool = False,
         sink: Optional[OutcomeSink] = None,
         live: Optional["EventProcessor"] = None,
+        before_send: Optional[Callable[[], Awaitable[None]]] = None,
     ) -> None:
         """Message event processor
 
@@ -158,6 +171,11 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
                 copies a drip's history beside it: their fan-outs in flight and
                 dedup turns are one — an edit/delete of a post this one is
                 sending waits for it, the same post from two sources goes once.
+            before_send (optional): awaited before each send of a new post (past
+                its skips and filters: what isn't sent isn't asked) — a drip's
+                turn on the account (``telemirror.past.AccountPace``). It doesn't
+                wait (the fan-out holds what the live mirror's share): not the
+                post's turn — ``SendLater``.
         """
         self._chat_mapping = chat_mapping
         self._sink = sink
@@ -175,6 +193,7 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
         self._client = client
         self._logger = logger
         self._strict_media_errors = strict_media_errors
+        self._before_send = before_send
         # Public t.me/<username> → Telethon peer id, resolved once per process.
         # Only successful resolutions are stored; a miss may become resolvable later.
         self._username_id_cache: LRUCache[str, int] = LRUCache(capacity=256)
@@ -282,6 +301,17 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
             # waiters) — this waiter being cancelled must not cancel them.
             await asyncio.gather(*(asyncio.shield(f) for f in pending))
 
+    async def _after_fanouts(
+        self: "EventProcessor", chat_id: int, message_ids: List[int]
+    ) -> None:
+        """A fan-out of these messages starts once none is under way: the live
+        update and the catch-up (``Mirroring._catch_up``) of one post, a
+        redelivered update — the later one's check (``already_mirrored``)
+        sees what the first sent. None left: the caller's ``_track_fanout``
+        registers it with no wait in between."""
+        while any(self._fanout_inflight.get((chat_id, mid)) for mid in message_ids):
+            await self._await_fanouts(chat_id, message_ids)
+
     @property
     def logger(self: "EventProcessor") -> logging.Logger:
         """Read-only access for callers that hold an `EventProcessor` but
@@ -294,10 +324,11 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
         async def wrapper(self: "EventProcessor", *args, **kw):
             try:
                 return await fn(self, *args, **kw)
-            except (*FLOOD_ERRORS, MediaDownloadError):
+            except (*FLOOD_ERRORS, MediaDownloadError, SendLater):
                 # >threshold FloodWait, or (past_mode only, via strict_media_mode)
-                # a media download that outlived its retries: reach past_mode's
-                # retry wrapper so the checkpoint isn't advanced past the message.
+                # a media download that outlived its retries, or a drip's post
+                # not to go yet: reach past_mode, so the checkpoint isn't
+                # advanced past the message.
                 raise
             except Exception as e:
                 outcomes = current_outcomes.get()
@@ -316,7 +347,8 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
         self: "EventProcessor", chat_id: int, ids: List[int], link: str
     ) -> AsyncIterator[None]:
         """A new post's fan-out: its `Outcomes` (``current_outcomes`` while it
-        runs), handed to the sink at the end — however it ends."""
+        runs), handed to the sink at the end — however it ends, but for a flood
+        its caller sends it again after (``_floods_retried``)."""
         outcomes = Outcomes()
         token = current_outcomes.set(outcomes)
         error: Optional[BaseException] = None
@@ -328,7 +360,8 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
         finally:
             current_outcomes.reset(token)
             outcomes.finish(error)
-            if self._sink is not None:
+            # a flood its caller waits out and sends it again after: not a failure
+            if self._sink is not None and not (isinstance(error, FLOOD_ERRORS) and _floods_retried.get()):
                 try:
                     self._sink.record(chat_id, ids, link, outcomes)
                 except Exception as e:  # noqa: BLE001 - the records never break the mirror
@@ -1129,6 +1162,7 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
         self: "EventProcessor", chat_id: int, message: EventMessage, message_link: str
     ):
         fp = self._fingerprint(chat_id, [message])
+        await self._after_fanouts(chat_id, [message.id])
         async with self._track_fanout([(chat_id, message.id)]), \
                 self._recording(chat_id, [message.id], message_link), \
                 self._dedup_turn(fp):
@@ -1138,6 +1172,7 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
         self: "EventProcessor", chat_id: int, album: EventAlbumMessage, album_link: str
     ) -> None:
         fp = self._fingerprint(chat_id, album)
+        await self._after_fanouts(chat_id, [m.id for m in album])
         async with self._track_fanout([(chat_id, m.id) for m in album]), \
                 self._recording(chat_id, [m.id for m in album], album_link), \
                 self._dedup_turn(fp):
@@ -1291,6 +1326,8 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
                         config, reply_to_messages, outgoing_chat
                     )
                     send_to = self._send_album_to if album else self._send_message_to
+                    if self._before_send is not None:
+                        await self._before_send()
                     delivered = False
                     await send_to(
                         chat_id=chat_id,
@@ -1535,6 +1572,13 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
         if sent is not None:
             await track_media(sent)
 
+    def _own(self: "EventProcessor", chat_id: int, rows: list) -> list:
+        """The copies on this mirror's directions from ``chat_id``: another
+        project's on the account (``telemirror.live``) or a direction taken off
+        the config aren't this one's to edit or delete."""
+        targets = self._chat_mapping.get(chat_id, {})
+        return [row for row in rows if row.mirror_channel in targets]
+
     @__handle_exceptions
     async def edit_message(
         self: "EventProcessor", chat_id: int, message: EventMessage, message_link: str
@@ -1545,7 +1589,9 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
         # finish before reading the DB, so every target it actually reached
         # gets the edit, not just the ones tracked so far.
         await self._await_fanouts(chat_id, [message.id])
-        outgoing_messages = await self._database.get_messages(message.id, chat_id)
+        # Its own copies only, before the album check: another project's on
+        # the account (``_own``) may be in while this one's album isn't yet.
+        outgoing_messages = self._own(chat_id, await self._database.get_messages(message.id, chat_id))
         if (
             not outgoing_messages
             and message.grouped_id
@@ -1555,7 +1601,7 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
             # The album event may not be dispatched yet: see _ALBUM_EVENT_DELAY_SEC.
             await asyncio.sleep(_ALBUM_EVENT_GRACE_SEC)
             await self._await_fanouts(chat_id, [message.id])
-            outgoing_messages = await self._database.get_messages(message.id, chat_id)
+            outgoing_messages = self._own(chat_id, await self._database.get_messages(message.id, chat_id))
         if not outgoing_messages:
             self._logger.warning(
                 f"[Edit message]: No target messages to edit for {message_link}"
@@ -1583,17 +1629,7 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
         )
 
         for outgoing_message in outgoing_messages:
-            configs = self._chat_mapping.get(chat_id, {}).get(
-                outgoing_message.mirror_channel
-            )
-
-            if configs is None:
-                self._logger.warning(
-                    f"[Edit message]: No direction configs for "
-                    f"{chat_id}->{outgoing_message.mirror_channel}"
-                )
-                continue
-
+            configs = self._chat_mapping[chat_id][outgoing_message.mirror_channel]
             configs_to_try = self._configs_to_try_for_topic(
                 configs,
                 outgoing_message.source_topic_id,
@@ -1814,9 +1850,8 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
         # any such fan-out to finish before reading the DB, so we see every
         # target it actually reached instead of only the ones tracked so far.
         await self._await_fanouts(chat_id, message_ids)
-        deleting_messages = await self._database.get_messages_batch(
-            message_ids, chat_id
-        )
+        # As edit_message's: its own copies only, before the album check.
+        deleting_messages = self._own(chat_id, await self._database.get_messages_batch(message_ids, chat_id))
         if not deleting_messages and any(
             not c.disable_delete
             for cfgs in self._chat_mapping.get(chat_id, {}).values()
@@ -1826,9 +1861,7 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
             # _ALBUM_EVENT_DELAY_SEC); MessageDeleted carries no grouped_id to tell.
             await asyncio.sleep(_ALBUM_EVENT_GRACE_SEC)
             await self._await_fanouts(chat_id, message_ids)
-            deleting_messages = await self._database.get_messages_batch(
-                message_ids, chat_id
-            )
+            deleting_messages = self._own(chat_id, await self._database.get_messages_batch(message_ids, chat_id))
         if not deleting_messages:
             self._logger.warning(
                 f"[Delete message]: No target messages to delete for chat#{chat_id}"
@@ -1844,17 +1877,7 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
         forgetting: Dict[Tuple[int, Optional[int]], List[int]] = {}
 
         for deleting_message in deleting_messages:
-            configs = self._chat_mapping.get(chat_id, {}).get(
-                deleting_message.mirror_channel
-            )
-
-            if configs is None:
-                self._logger.warning(
-                    f"[Delete message]: No direction configs for "
-                    f"{chat_id}->{deleting_message.mirror_channel}"
-                )
-                continue
-
+            configs = self._chat_mapping[chat_id][deleting_message.mirror_channel]
             config = self._config_for_topic(
                 configs,
                 deleting_message.source_topic_id,
@@ -2234,6 +2257,10 @@ class Mirroring:
     # long all together — disconnect's ≤10 s on top stays within systemd's 90 s
     # to stop (TimeoutStopSec isn't set), so a hung Bot API doesn't get it killed.
     STOP_NOTICES_SEC = 60
+    # At a start: the sources' posts since the mirror was last up (a restart,
+    # a crash, a history replay's pause, ⏹), at most this far back — copied
+    # then; the ones it copied already are skipped (``already_mirrored``).
+    CATCH_UP_MAX_SEC = 24 * 3600
 
     def __init__(
         self: "Mirroring",
@@ -2246,6 +2273,7 @@ class Mirroring:
         chat_names_key: Optional[str] = None,
         sink: Optional[LiveSink] = None,
         history: Optional[Callable[[TelegramClient, "EventProcessor"], Coroutine[Any, Any, None]]] = None,
+        others: Sequence["Mirroring"] = (),
     ) -> None:
         """Configure channels mirroring
 
@@ -2264,6 +2292,10 @@ class Mirroring:
             history (optional): Run in the background once signed in, stopped
                 with the mirror — the history copied at a drip's pace
                 (``telemirror.past.drip_history``).
+            others (optional): The other projects on this session
+                (``telemirror.live``): each its own mirror — handlers, sink,
+                notices, history — on this one's client; the connection, the
+                watchdog and the account's private messages are this one's.
         """
         set_album_event_timeout(delay_sec=_ALBUM_EVENT_DELAY_SEC)
 
@@ -2275,6 +2307,11 @@ class Mirroring:
         self._notifier = notifier
         self._sink = sink
         self._history = history
+        self._others = list(others)
+        # {source: when it was last seen up} (``live_seen_path``), and the
+        # sources whose catch-up isn't through: their time stays put.
+        self._seen_at: Dict[int, float] = {}
+        self._behind: Set[int] = set()
 
         self._processor = EventProcessor(
             chat_mapping=chat_mapping,
@@ -2287,7 +2324,8 @@ class Mirroring:
         self._last_update_ts = time.monotonic()
 
     async def run(self: "Mirroring") -> None:
-        self._logger.info(f"Channels mirroring config:\n{self.stringify_config()}")
+        for m in (self, *self._others):
+            m._logger.info(f"Channels mirroring config:\n{m.stringify_config()}")
         await self.__connect_client(self._client)
 
     def stringify_config(self: "Mirroring") -> str:
@@ -2414,9 +2452,79 @@ class Mirroring:
                 f"Could not save chat titles for the panel: {type(e).__name__}: {e}"
             )
 
+    def _seen(self: "Mirroring", client: TelegramClient) -> None:
+        """Connected now: each source's next catch-up starts here
+        (``live_seen_path``) — but one whose catch-up isn't through
+        (``_behind``). Disconnected: nothing — the posts of an outage are the
+        next start's. A file that can't be written is logged."""
+        assert self._sink is not None
+        if not telegram_client.transport_up(client):
+            return
+        now = time.time()
+        self._seen_at = {s: self._seen_at[s] if s in self._behind else now for s in self._chat_mapping}
+        try:
+            write_json(live_seen_path(self._sink.key), {str(s): t for s, t in self._seen_at.items()})
+        except OSError as e:
+            self._logger.error(f"Could not save when the mirror was last up: {type(e).__name__}: {e}")
+
+    async def _catch_up(self: "Mirroring", client: TelegramClient) -> None:
+        """The posts each source in ``_behind`` got while this mirror was down —
+        since its seen time (at most ``CATCH_UP_MAX_SEC`` back) up to the
+        newest one now; the newer ones are the live handlers' (registered
+        before; a post both get goes out once: ``_after_fanouts``). Telegram
+        asking to wait: the source goes on after the wait from the post it
+        stopped at — kept off the sink meanwhile (``_floods_retried``). A
+        source that fails otherwise is skipped (logged) and stays behind: the
+        next start tries it again."""
+        token = _floods_retried.set(True)
+        try:
+            caught = 0
+            sources = [s for s in self._chat_mapping if s in self._behind]
+            done_id = 0  # the source's last post gone through: a flood goes on past it
+            # every source's window counted now: a long flood on one doesn't move any
+            floor = time.time() - self.CATCH_UP_MAX_SEC
+            starts = {s: datetime.fromtimestamp(max(self._seen_at[s], floor), timezone.utc) for s in sources}
+            while sources:
+                source = sources[0]
+                start = starts[source]
+                try:
+                    newest = await client.get_messages(source, limit=1)
+                    if newest and newest[0].grouped_id and newest[0].date is not None \
+                            and time.time() - newest[0].date.timestamp() < _ALBUM_EDIT_RACE_WINDOW_SEC:
+                        # an album just posted, maybe still coming in: read once it's
+                        # whole, or its first items go alone and the live album is skipped
+                        await asyncio.sleep(_ALBUM_EVENT_GRACE_SEC)
+                        newest = await client.get_messages(source, limit=1)
+                    if newest:
+                        async for group in iter_message_groups(client.iter_messages(
+                            source, offset_date=start, reverse=True, min_id=done_id, max_id=newest[0].id + 1
+                        )):
+                            items = group if isinstance(group, list) else [group]
+                            link = private_message_link(source, items[0].id)
+                            if isinstance(group, list):
+                                await self._processor.new_album(source, items, link)
+                            else:
+                                await self._processor.new_message(source, group, link)
+                            done_id = max(m.id for m in items)
+                            caught += 1
+                    self._behind.discard(source)
+                except FLOOD_ERRORS as e:
+                    self._logger.info(f"[Catch-up]: Telegram asks to wait {e.seconds} s — chat#{source} goes on then")
+                    await asyncio.sleep(e.seconds)
+                    continue
+                except Exception as e:  # noqa: BLE001 - one source's failure: the others go on
+                    self._logger.warning(f"[Catch-up]: chat#{source} skipped: {type(e).__name__}: {e}")
+                sources.pop(0)
+                done_id = 0
+            if caught:
+                self._logger.info(f"[Catch-up]: {caught} post(s) from while the mirror was down gone through")
+        finally:
+            _floods_retried.reset(token)
+
     async def _sink_loop(self: "Mirroring", client: TelegramClient) -> None:
         while True:
             await asyncio.sleep(self.SINK_TICK_SEC)
+            self._seen(client)
             try:
                 await self._handle_requests(client)
                 assert self._sink is not None  # run only with one
@@ -2474,16 +2582,20 @@ class Mirroring:
             await self._processor.new_message(chat_id=chat, message=messages[0], message_link=link)
 
     async def __connect_client(self: "Mirroring", client: TelegramClient) -> None:
+        mirrors = [self, *self._others]
         watchdog_task: Optional[asyncio.Task] = None
-        sink_task: Optional[asyncio.Task] = None
-        history_task: Optional[asyncio.Task] = None
-        log_handler: Optional[NoticeLogHandler] = None
+        tasks: List[asyncio.Task] = []
+        # (handler, its logger): this one's on "telemirror", the others' on their own
+        log_handlers: List[Tuple[NoticeLogHandler, logging.Logger]] = []
         try:
             # First of all: the notices go through the panel's bot, not the
             # account — a refused sign-in or a ban reaches the admins too.
-            if self._notifier is not None:
-                log_handler = NoticeLogHandler(self._notifier, asyncio.get_running_loop())
-                logging.getLogger("telemirror").addHandler(log_handler)
+            for m in mirrors:
+                if m._notifier is not None:
+                    handler = NoticeLogHandler(m._notifier, asyncio.get_running_loop())
+                    log_logger = logging.getLogger("telemirror") if m is self else m._logger
+                    log_logger.addHandler(handler)
+                    log_handlers.append((handler, log_logger))
 
             await connect_with_timeout(client, self.CONNECT_TIMEOUT_SEC)
 
@@ -2506,30 +2618,41 @@ class Mirroring:
             # narrower: a live broadcast-channel post arriving mid-sync could be
             # both dispatched live and picked up by the sync's own history walk,
             # sending it twice — a visible duplicate, not a silent loss.
-            EventHandlers(
-                client=client,
-                chats=list(self._chat_mapping.keys()),
-                processor=self._processor,
-                notifier=self._notifier,
-            )
+            for m in mirrors:
+                EventHandlers(
+                    client=client,
+                    chats=list(m._chat_mapping.keys()),
+                    processor=m._processor,
+                    # the account's private messages: told once
+                    notifier=self._notifier if m is self else None,
+                )
 
-            if self._sink is not None:
-                sink_task = asyncio.create_task(self._sink_loop(client))
-            if self._history is not None:
-                history_task = asyncio.create_task(self._history(client, self._processor))
+            for m in mirrors:
+                if m._sink is not None:
+                    # read before its first tick writes it; a source never seen
+                    # (a first start, a new direction) has nothing to catch up
+                    m._seen_at = load_live_seen(m._sink.key)
+                    m._behind = {s for s in m._chat_mapping if s in m._seen_at and s != m._broadcast_channel}
+                    if m._behind:  # the broadcast channel: _sync_broadcast_channel's
+                        tasks.append(asyncio.create_task(m._catch_up(client)))
+                    tasks.append(asyncio.create_task(m._sink_loop(client)))
+                if m._history is not None:
+                    tasks.append(asyncio.create_task(m._history(client, m._processor)))
 
-            if self._chat_names_key:
-                await self._save_chat_names(client)
+            for m in mirrors:
+                if m._chat_names_key:
+                    await m._save_chat_names(client)
 
-            if self._broadcast_channel:
-                try:
-                    await self._sync_broadcast_channel(client)
-                except Exception as e:
-                    self._logger.error(
-                        f"[Sync broadcast]: failed, live mirroring will continue. "
-                        f"{type(e).__name__}: {e}",
-                        exc_info=True,
-                    )
+            for m in mirrors:
+                if m._broadcast_channel:
+                    try:
+                        await m._sync_broadcast_channel(client)
+                    except Exception as e:
+                        m._logger.error(
+                            f"[Sync broadcast]: failed, live mirroring will continue. "
+                            f"{type(e).__name__}: {e}",
+                            exc_info=True,
+                        )
 
             await client.run_until_disconnected()
         except (errors.UserDeactivatedBanError, errors.UserDeactivatedError):
@@ -2550,12 +2673,15 @@ class Mirroring:
         finally:
             if watchdog_task is not None:
                 await cancel_and_await(watchdog_task)
-            if sink_task is not None:
-                await cancel_and_await(sink_task)
-            if history_task is not None:
-                await cancel_and_await(history_task)
+            for task in tasks:
+                await cancel_and_await(task)
+            if watchdog_task is not None:  # it was up (signed in): seen till now
+                for m in mirrors:
+                    if m._sink is not None:
+                        m._seen(client)
             sdnotify.notify("STOPPING=1")
-            self._processor.stop()
+            for m in mirrors:
+                m._processor.stop()
             try:
                 # Cancels the posts still under way: their outcomes («зеркало
                 # остановилось») reach the sink before it's written.
@@ -2570,22 +2696,25 @@ class Mirroring:
                         await asyncio.sleep(album_due)
                     except asyncio.CancelledError:
                         pass  # a second SIGTERM: the rest of the stop still runs
-                await self._processor.cancel_fanouts()  # …and the albums
-                if self._sink is not None:
+                for m in mirrors:
+                    await m._processor.cancel_fanouts()  # …and the albums
+                sinks = [m._sink for m in mirrors if m._sink is not None]
+                for sink in sinks:
                     # The files first, whatever becomes of the notices: cut by the
                     # deadline, or by a second SIGTERM before they've even started.
-                    self._sink.close()
+                    sink.close()
                 try:
                     # One deadline for the last notices, within systemd's 90 s to stop.
-                    await asyncio.wait_for(asyncio.gather(*(
-                        closing.aclose() for closing in (self._sink, log_handler) if closing is not None
-                    )), self.STOP_NOTICES_SEC)
+                    await asyncio.wait_for(asyncio.gather(
+                        *(sink.aclose() for sink in sinks),
+                        *(handler.aclose() for handler, _ in log_handlers),
+                    ), self.STOP_NOTICES_SEC)
                 except asyncio.TimeoutError:
                     self._logger.info("The last notices didn't go out in time")
                 finally:
-                    if log_handler is not None:
-                        logging.getLogger("telemirror").removeHandler(log_handler)
-                        log_handler.close()
+                    for handler, log_logger in log_handlers:
+                        log_logger.removeHandler(handler)
+                        handler.close()
 
     def __watchdog_probe(
         self: "Mirroring", client: TelegramClient

@@ -16,7 +16,7 @@ from bot.routers import _units
 from bot.runtime import Runtime
 from bot.screens import open_screen, show, view
 from bot.systemd import Systemd
-from bot.texts import esc, unit_label
+from bot.texts import esc, project_label, unit_label
 from telemirror.projects import Project, list_projects
 
 router = Router(name="tasks")
@@ -69,7 +69,13 @@ async def unit_view(message: Message, edit: bool, nav: NavCB, *, project: Projec
             lines.append(f"Последний запуск: <b>{texts.result_text(st.result)}</b>")
         if unit == project.past_unit and (line := await _units.progress(sysd, unit, st)):
             lines.append(line)
-    journal = await _units.journal_text(sysd, unit, st)
+    if unit == project.live_unit and st is not None and st.running \
+            and (host := status.host_of(project)).key != project.key:
+        lines.append(f"👤 Зеркала этого аккаунта работают в одном процессе — посты проекта копирует "
+                     f"запуск {esc(project_label(host))}; ниже — строки этого проекта из его журнала.")
+        journal = await _units.hosted_journal_text(sysd, project, host)
+    else:
+        journal = await _units.journal_text(sysd, unit, st)
     if not sysd.available:
         lines.append(texts.SYSTEMD_UNAVAILABLE)
     body = "\n".join(lines) + ("\n\n" + journal if journal else "")
