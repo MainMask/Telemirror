@@ -389,3 +389,24 @@ def test_tail_text_without_entities_is_not_markdown_parsed():
 
     assert captured[0].message == text
     assert not captured[0].entities
+
+
+def test_new_message_tail_over_the_text_limit_goes_in_parts(monkeypatch):
+    """A footer can take a caption's tail past 4096: it's sent in parts, each a reply to the media."""
+    db = run(InMemoryDatabase())
+    calls = []
+
+    async def fake_send_message(client, entity, message, **kw):
+        calls.append((message, kw.get("reply_to")))
+        if len(calls) == 1:
+            raise mirroring.errors.MediaCaptionTooLongError(request=None)
+        return types.Message(id=777 + len(calls), peer_id=types.PeerChannel(1), message="")
+
+    monkeypatch.setattr(mirroring, "send_message", fake_send_message)
+
+    msg = make_message("x\n" * 2600, media=types.MessageMediaUnsupported(), channel_id=1000)
+    run(_proc(db).new_message(SOURCE, msg, "link"))
+
+    tails = calls[2:]
+    assert len(tails) == 2 and all(len(t) <= 4096 for t, _ in tails)
+    assert {r for _, r in tails} == {779}

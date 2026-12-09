@@ -116,6 +116,7 @@ SCREENS = {s.id: s for s in (
         Button("dir_src", "📨 Откуда", "каналы, из которых берутся посты", writes=True),
         Button("dir_dst", "🎯 Куда", "каналы, в которые посты копируются", writes=True),
         Button("dir_delay", "⏱ Пауза между отправками", "сколько секунд ждать между отправками", writes=True),
+        Button("dir_footer", "📎 Подвал", "свой подвал этого направления или без подвала", writes=True),
         Button("dir_del", "🗑 Удалить направление", "убрать это направление", style=DANGER, writes=True),
     ), project=True),
     Screen("dflt", DIR_FILTERS, "свой список фильтров вместо общих", "dir", project=True),
@@ -174,6 +175,7 @@ SCREENS = {s.id: s for s in (
                writes=True),
         Button("p_dedup", "🧬 Без дублей", "не копировать в канал пост, который уже пришёл в него из "
                                             "другого источника", COPYING, writes=True),
+        Button("p_footer", "📎 Подвал", "ссылки в конце каждого скопированного поста", COPYING, writes=True),
         Button("rename", "🏷 Переименовать", "новое имя проекта", PROJECT),
         Button("icon", "🎨 Значок", "эмодзи перед именем", PROJECT),
         Button("account", "👤 Аккаунт", "от чьего имени копируются посты", PROJECT),

@@ -25,7 +25,7 @@ router = Router(name="params")
 
 TOGGLES = {"p_edits": "disable_edit", "p_dels": "disable_delete", "p_mode": "mode"}
 VALUES = {"p_bc": "broadcast_channel", "p_bct": "broadcast_targets", "p_link": "fallback_link_url",
-          "p_dedup": "dedup_hours"}
+          "p_dedup": "dedup_hours", "p_footer": "footer"}
 CHAT_KEYS = ("broadcast_channel", "broadcast_targets")  # their prompt has 📇 Выбрать из списка
 ASKS = {
     "broadcast_channel": "Из какого канала рассылать посты во все ваши каналы проекта?\n\n"
@@ -49,6 +49,12 @@ ASKS = {
                    "Повтором считается пост с тем же текстом и теми же фото и видео, а пост без фото и видео — "
                    "с тем же текстом длиной от 20 символов. Фото и видео, загруженные заново, считаются другими.\n\n"
                    "<code>0</code> или <code>-</code> — выключить.",
+    "footer": "Подвал добавляется в конец каждого скопированного поста, после его текста.\n\n"
+              "Пришлите текст подвала. Ссылки делайте как в обычном сообщении Telegram (выделить слово → "
+              "ссылка) или так: <code>[OTC](https://t.me/otc)</code>. Жирный и курсив тоже сохранятся. "
+              "Например: <code>🤝 [OTC](https://t.me/otc) | ⭐️ [Звёзды](https://t.me/stars)</code>\n\n"
+              "У направления может быть свой подвал или никакого: кнопка в карточке направления.\n\n"
+              "<code>-</code> — убрать подвал.",
 }
 
 
@@ -100,15 +106,19 @@ async def manage_view(message: Message, edit: bool, nav: NavCB, *, project: Proj
         "p_link": f"{title('p_link')}: " + ("задана" if data.get("fallback_link_url") else "нет"),
         "p_dedup": f"{title('p_dedup')}: " + (f"{esc(data['dedup_hours'])} ч" if data.get("dedup_hours")
                                               else texts.on_off(False)),
+        "p_footer": f"{title('p_footer')}: " + ("задан" if data.get("footer") else "нет"),
     }
     lines = [f"👤 Аккаунт: {esc(account_label(project.session))}"]
     if not info.writable:
         lines.append(texts.unreadable(info))
-    elif data.get("fallback_link_url"):
-        lines.append(f"{title('p_link')}: {value_text(data, 'fallback_link_url', info.names)}")
+    else:
+        if data.get("fallback_link_url"):
+            lines.append(f"{title('p_link')}: {value_text(data, 'fallback_link_url', info.names)}")
+        if data.get("footer"):
+            lines.append(f"{title('p_footer')}: {value_text(data, 'footer')}")
     own = {label: n for label, key in (("правки", "disable_edit"), ("удаления", "disable_delete"),
                                        ("режим", "mode"), ("запасная ссылка", "fallback_link_url"),
-                                       ("без дублей", "dedup_hours"))
+                                       ("без дублей", "dedup_hours"), ("подвал", "footer"))
            if (n := _own(data, key))}
     if own:
         lines.append("✳️ Свои значения в файле настроек (на них эти кнопки не действуют): "
@@ -170,6 +180,8 @@ async def set_value(message: Message, state: FSMContext, raw: str, data: dict, p
         value = [configparse.yaml_ref(r) for r in configparse.parse_chat_refs(raw)]
     elif key == "dedup_hours":
         value = configparse.parse_hours(raw) or None  # 0: off, as removed
+    elif key == "footer":
+        value = configparse.parse_footer(message.text or "", message.entities)
     else:
         value = configparse.parse_url(raw)
     await leave_form(message.chat.id, state)

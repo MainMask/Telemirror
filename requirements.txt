@@ -1,4 +1,4 @@
-telethon==1.44.0
+telethon==1.46.0
 opencv-python-headless==5.0.0.93
 pillow==12.3.0
 # simple-lama-inpainting: see install.sh (broken pillow<10 pin, install with --no-deps)

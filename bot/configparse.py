@@ -7,6 +7,9 @@ import re
 from datetime import datetime
 from typing import Any
 
+from telethon.extensions import markdown
+from telethon.tl import types
+
 from bot import settings
 
 # `-100…` channel id with an optional `#topic`; ids are always -100-prefixed for
@@ -197,6 +200,30 @@ def parse_number(raw: str) -> Any:
     if not math.isfinite(number):  # «nan», «inf»
         raise ConfigError("bad_number", value)
     return number
+
+
+# Telegram's formatting of a typed footer → the footer's markdown (``footer:``,
+# telemirror FooterFilter: Telethon's). Others (underline…) have no markdown: dropped.
+_FOOTER_ENTITIES = {
+    "bold": types.MessageEntityBold, "italic": types.MessageEntityItalic,
+    "strikethrough": types.MessageEntityStrike, "code": types.MessageEntityCode,
+}
+NO_FOOTER = "0"  # typed for a direction: no footer at all (`-` — the project's)
+
+
+def parse_footer(text: str, entities: Any) -> str:
+    """A footer as typed (a message's ``text`` and ``entities``): its links,
+    bold, italic… as markdown; ``[OTC](https://…)`` typed as is stays so."""
+    converted = []
+    for e in entities or []:
+        if e.type == "text_link":
+            converted.append(types.MessageEntityTextUrl(e.offset, e.length, url=e.url))
+        elif e.type in _FOOTER_ENTITIES:
+            converted.append(_FOOTER_ENTITIES[e.type](e.offset, e.length))
+    value = parse_text(markdown.unparse(text, converted).strip())
+    if "{" in value or "}" in value:
+        raise ConfigError("bad_footer", value[:50])
+    return value
 
 
 def parse_text(raw: str) -> str:

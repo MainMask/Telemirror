@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from typing import Any, AsyncIterator, Awaitable, Callable, Coroutine, Dict, List, Optional, Sequence, Set, Tuple
 
-from telethon import TelegramClient, errors, events, utils
+from telethon import TelegramClient, errors, events, functions, utils
 from telethon.tl import types
 
 from telemirror.dedup import fingerprint
@@ -28,7 +28,8 @@ from telemirror.messagefilters import (
     source_media_id,
     strict_media_mode,
 )
-from telemirror.messagefilters.base import FilterAction
+from telemirror.messagefilters.base import FilterAction, FilterResult
+from telemirror.messagefilters.messagefilters import takes_caption
 from telemirror.misc import sdnotify, telegram_client
 from telemirror.misc.links import private_message_link
 from telemirror.misc.lrucache import LRUCache
@@ -47,6 +48,9 @@ from telemirror.notify import BotNotifier
 from telemirror.outcomes import OutcomeSink, Outcomes
 from telemirror.outcomes import current as current_outcomes
 from telemirror.projects import live_seen_path, load_live_seen, save_chat_names, write_json
+from telemirror.richmessage import (
+    flat_parts, flatten, media_key, media_of, rewrite_urls, set_media, text_edits, text_parts, to_input,
+)
 from telemirror.sink import LiveSink
 from telemirror.storage import Database, MirrorMessage
 
@@ -194,6 +198,9 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
         self._logger = logger
         self._strict_media_errors = strict_media_errors
         self._before_send = before_send
+        # The account refused a rich post (RICH_MESSAGE_UNSUPPORTED: no Telegram
+        # Premium): the next ones go straight as regular posts, till a restart.
+        self._rich_unsupported = False
         # Public t.me/<username> → Telethon peer id, resolved once per process.
         # Only successful resolutions are stored; a miss may become resolvable later.
         self._username_id_cache: LRUCache[str, int] = LRUCache(capacity=256)
@@ -581,6 +588,12 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
         this is called with for the same source event. ``to_topic_id`` is the
         current target's own topic (``config.to_topic_id``).
         """
+        if message.rich_message is not None:
+            # A rich post's links are in its blocks (it has no entities).
+            await rewrite_urls(message.rich_message.blocks, lambda url: self._try_rewrite_tg_link(
+                url, source_chat_id, message, outgoing_chat, fallback_link_url, link_cache, to_topic_id,
+            ))
+            return
         if not message.entities:
             return
 
@@ -625,6 +638,62 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
 
         if surrogate_text:
             message.message = utils.del_surrogate(surrogate_text)
+
+    async def _filter(
+        self: "EventProcessor", config: DirectionConfig, entity, event_type, outgoing_chat: int,
+        kept_media: Optional[list] = None,
+    ) -> FilterResult:
+        """``config.filters`` on `entity`. A rich post's photos and documents
+        go through them along with it, as an album's items (one media each):
+        the stamp, the re-upload of protected media, the renaming are theirs
+        as a regular post's, and a skip of any item skips the post. Its
+        re-uploaded ones are then put in its blocks (`_put_rich_media`).
+        Its text (`richmessage.flatten`) is given it first: the text filters
+        (a footer, a replacement…) change it as a regular post's, for the
+        regular post it's sent as without Telegram Premium. `kept_media`: its
+        copy's photos and documents (an edit's, the post's being the same):
+        put in its blocks as they are, its own not filtered."""
+        rich = None if isinstance(entity, list) else entity.rich_message
+        if rich is not None:
+            entity.message, entity.entities = flatten(rich)
+        if rich is not None and kept_media is not None and len(kept_media) == len(media_of(rich)):
+            action, post = await config.filters.process(entity, event_type)
+            assert not isinstance(post, list)  # one message in, one out
+            if action is FilterAction.CONTINUE:
+                set_media(post.rich_message, kept_media)
+            return FilterResult(action, post)
+        if rich is None or not (rich.photos or rich.documents):
+            return await config.filters.process(entity, event_type)
+        items = [entity]
+        for media in media_of(rich):
+            item = self.copy_message(entity)
+            item.message, item.entities, item.rich_message, item.media = "", None, None, media
+            items.append(item)
+        action, items = await config.filters.process(items, event_type)
+        post = items[0]
+        if action is FilterAction.CONTINUE:
+            await self._put_rich_media(post.rich_message, [i.media for i in items[1:]], outgoing_chat)
+        return FilterResult(action, post)
+
+    async def _put_rich_media(
+        self: "EventProcessor", rich: types.RichMessage, media: list, outgoing_chat: int
+    ) -> None:
+        """`rich`'s photos and documents by their filtered `media`: one a
+        filter re-uploaded (an ``upload_file`` handle, ``InputMediaUploaded*``)
+        is made a photo/document first — a rich post takes only those."""
+        files = []
+        for m in media:
+            if isinstance(m, types.MessageMediaPhoto):
+                files.append(m.photo)
+                continue
+            if isinstance(m, types.MessageMediaDocument):
+                files.append(m.document)
+                continue
+            if isinstance(m, (types.InputFile, types.InputFileBig)):
+                m = types.InputMediaUploadedPhoto(file=m)
+            uploaded = await self._client(functions.messages.UploadMediaRequest(peer=outgoing_chat, media=m))
+            files.append(uploaded.photo if isinstance(uploaded, types.MessageMediaPhoto) else uploaded.document)
+        set_media(rich, files)
 
     def _matches_from_topic(
         self: "EventProcessor", config: DirectionConfig, message: EventMessage
@@ -795,17 +864,24 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
         mirrors: List[MirrorMessage],
     ) -> Dict[Tuple[int, Optional[int]], MirrorMessage]:
         """Group `mirrors` by `(mirror_channel, mirror_topic_id)`, keeping
-        only slots reached by a single mirror. A pre-migration row (or a
-        legitimate duplicate) with `mirror_topic_id is None` still collides
-        with any sibling row that also has `mirror_topic_id is None` in the
-        same channel — such a slot is left out entirely rather than
-        guessing. Shared by `_reply_target_mirrors` and
+        only slots reached by a single copy. Rows of one direction (one
+        `source_topic_id` too) are one copy in parts (a rich post sent as a
+        regular one, `_send_rich_to`): its first part (the least id) stands
+        for it. Rows of directions with different source topics collide —
+        such a slot is left out entirely rather than guessing. Pre-migration
+        rows (no topics recorded, both None) of several topic-scoped
+        directions can't be told from one copy's parts: they're taken for
+        one too. Shared by `_reply_target_mirrors` and
         `__resolve_tg_link_mirrors`.
         """
         by_key: Dict[Tuple[int, Optional[int]], List[MirrorMessage]] = {}
         for mm in mirrors:
             by_key.setdefault((mm.mirror_channel, mm.mirror_topic_id), []).append(mm)
-        return {key: rows[0] for key, rows in by_key.items() if len(rows) == 1}
+        return {
+            key: min(rows, key=lambda mm: mm.mirror_id)
+            for key, rows in by_key.items()
+            if len({mm.source_topic_id for mm in rows}) == 1
+        }
 
     async def _reply_target_mirrors(
         self: "EventProcessor", chat_id: int, reply_to_msg_id: int
@@ -817,9 +893,9 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
         A mirror channel can hold more than one mirror of the same source
         message when it's reached by more than one topic-scoped
         ``DirectionConfig``. `_unambiguous_mirror_per_channel` resolves that
-        by topic; a slot that's still ambiguous (e.g. pre-migration rows with
-        no recorded topic) is left out entirely rather than reply-chaining to
-        a mirror_id that may live in the wrong topic.
+        by topic; a slot that's still ambiguous (rows of directions with
+        different source topics) is left out entirely rather than
+        reply-chaining to a mirror_id that may live in the wrong topic.
         """
         mirrors = await self._database.get_messages(reply_to_msg_id, chat_id)
         return {
@@ -946,14 +1022,18 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
         outgoing_chat: int,
         text: str,
         entities: List[types.TypeMessageEntity],
-        reply_to_id: int,
+        reply_to_id: Optional[int],
         reply_to_topic_id: Optional[int],
         what: str,
         context_suffix: str,
-    ) -> None:
+        file: Optional[list] = None,
+        link_preview: bool = True,
+    ) -> Any:
         """Send one caption-tail text (the part split off a too-long caption)
         with a bounded FloodWait retry, shared by `_send_with_caption_split`'s
-        single text and `_send_album_with_caption_split`'s per-caption texts.
+        single text and `_send_album_with_caption_split`'s per-caption texts,
+        and a rich post's next part sent as a regular post (`file`: its
+        album; `_send_rich_to`). Returns what was sent (None — lost).
         Waiting out FloodWait in place here (rather than propagating, like every
         other send in this file) is safe only because the media/album it
         replies to is already tracked in the DB by the time this runs. Any
@@ -966,7 +1046,7 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
                 # NB: this follow-up text message is intentionally not written
                 # to the DB — only the media/album is tracked, so a later
                 # edit/delete of the source won't touch it.
-                await send_message(
+                return await send_message(
                     self._client,
                     entity=outgoing_chat,
                     message=text,
@@ -975,8 +1055,9 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
                     formatting_entities=entities or [],
                     reply_to=reply_to_id,
                     reply_to_topic_id=reply_to_topic_id,
+                    file=file,
+                    link_preview=link_preview,
                 )
-                return
             except FLOOD_ERRORS as e:
                 attempt += 1
                 if attempt > _TAIL_SEND_FLOOD_RETRY_LIMIT:
@@ -986,14 +1067,14 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
                         f"{_TAIL_SEND_FLOOD_RETRY_LIMIT} retries — giving up, caption "
                         f"text lost ({what} already delivered and tracked)"
                     )
-                    return
+                    return None
                 await asyncio.sleep(min(e.seconds, _TAIL_SEND_MAX_SINGLE_WAIT_SEC))
             except Exception as split_err:
                 self._logger.error(
                     f"Error while sending split {what} tail to chat#{outgoing_chat}{context_suffix}. "
                     f"{type(split_err).__name__}: {split_err}"
                 )
-                return
+                return None
 
     async def _send_with_caption_split(
         self: "EventProcessor",
@@ -1058,15 +1139,16 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
         # delivered — it must not depend on the tail's outcome to be recorded,
         # or a crash during the wait would make past_mode resend it.
         await track_media(outgoing_message)
-        await self._send_tail_text(
-            outgoing_chat=outgoing_chat,
-            text=text,
-            entities=entities,
-            reply_to_id=outgoing_message.id,
-            reply_to_topic_id=config.to_topic_id,
-            what="message",
-            context_suffix=context_suffix,
-        )
+        for part, part_entities in text_parts(text, entities):  # a footer can take it over the limit
+            await self._send_tail_text(
+                outgoing_chat=outgoing_chat,
+                text=part,
+                entities=part_entities,
+                reply_to_id=outgoing_message.id,
+                reply_to_topic_id=config.to_topic_id,
+                what="message",
+                context_suffix=context_suffix,
+            )
 
     async def _send_album_with_caption_split(
         self: "EventProcessor",
@@ -1148,15 +1230,16 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
                     f"sent, can't anchor caption for source item {i}"
                 )
                 continue
-            await self._send_tail_text(
-                outgoing_chat=outgoing_chat,
-                text=text,
-                entities=entities,
-                reply_to_id=outgoing_messages[i].id,
-                reply_to_topic_id=config.to_topic_id,
-                what="album",
-                context_suffix=context_suffix,
-            )
+            for part, part_entities in text_parts(text, entities):  # a footer can take it over the limit
+                await self._send_tail_text(
+                    outgoing_chat=outgoing_chat,
+                    text=part,
+                    entities=part_entities,
+                    reply_to_id=outgoing_messages[i].id,
+                    reply_to_topic_id=config.to_topic_id,
+                    what="album",
+                    context_suffix=context_suffix,
+                )
 
     async def new_message(
         self: "EventProcessor", chat_id: int, message: EventMessage, message_link: str
@@ -1297,9 +1380,10 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
                             )
 
                     try:
-                        filter_action, filtered = await config.filters.process(
-                            copies if album else copies[0],
+                        filter_action, filtered = await self._filter(
+                            config, copies if album else copies[0],
                             events.Album.Event if album else events.NewMessage.Event,
+                            outgoing_chat,
                         )
                     except (*FLOOD_ERRORS, MediaDownloadError):
                         raise  # past the per-target handler below: see the outer one
@@ -1365,7 +1449,17 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
     ) -> None:
         """One target of `_fan_out` for a single message: send (or forward)
         `filtered`, track it (`record`; `_fan_out` waits `config.send_delay`)."""
+        if config.mode == "copy" and filtered.rich_message is not None:
+            await self._send_rich_to(
+                chat_id=chat_id, link=link, outgoing_chat=outgoing_chat, config=config,
+                filtered=filtered, reply_to=reply_to, reply_to_topic_id=reply_to_topic_id, record=record,
+                source_media=media_key(source[0]),
+            )
+            return
         message = source[0]
+        tail = []  # a text over Telegram's limit (a footer made it longer): its next parts
+        if config.mode == "copy" and isinstance(filtered.media, (type(None), types.MessageMediaWebPage)):
+            (filtered.message, filtered.entities), *tail = text_parts(filtered.message, filtered.entities)
 
         async def track_media(sent: types.Message) -> None:
             await record([
@@ -1438,8 +1532,123 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
             source_link=link,
             on_caption_too_long=on_caption_too_long,
         )
-        if sent is not None:
-            await track_media(sent)
+        if sent is None:
+            return
+        await track_media(sent)
+        # Not tracked, as a caption's tail (`_send_with_caption_split`): an edit
+        # reaches the first part. In the target's topic, as a new post (`_send_rich_to`'s rest).
+        rest_reply_to, rest_reply_to_topic_id = self._resolve_reply_target(config, {}, outgoing_chat)
+        for text, entities in tail:
+            await self._send_tail_text(
+                outgoing_chat=outgoing_chat, text=text, entities=entities,
+                reply_to_id=rest_reply_to, reply_to_topic_id=rest_reply_to_topic_id,
+                what="message", context_suffix="", link_preview=False,
+            )
+
+    async def _send_rich_to(
+        self: "EventProcessor",
+        *,
+        chat_id: int,
+        link: str,
+        outgoing_chat: int,
+        config: DirectionConfig,
+        filtered: EventMessage,
+        reply_to: Optional[int],
+        reply_to_topic_id: Optional[int],
+        record: Callable[[Optional[List[MirrorMessage]]], Awaitable[None]],
+        source_media: Optional[int],
+    ) -> None:
+        """`_send_message_to` for a rich post (``telemirror.richmessage``): sent
+        as one when the account may (Telegram Premium), else as a regular post —
+        its photos in albums, then its text in messages (the album's caption
+        when it fits). Every message sent is tracked as the post's: the first
+        part's by `record` before the rest is sent (as `_send_with_caption_split`
+        does), the rest's after."""
+        rest: list = []  # (text, entities, files) of a regular post's next parts
+
+        async def send_first() -> list:
+            if not self._rich_unsupported:
+                try:
+                    return [await send_message(
+                        self._client, entity=outgoing_chat, message=filtered,
+                        reply_to=reply_to, reply_to_topic_id=reply_to_topic_id,
+                    )]
+                except errors.BadRequestError as e:
+                    if e.message != "RICH_MESSAGE_UNSUPPORTED":
+                        raise
+                self._rich_unsupported = True
+                self._logger.info(
+                    f"[New message]: {link} is a rich post, sent to chat#{outgoing_chat} "
+                    f"as a regular one (no Telegram Premium); so are the next ones till a restart"
+                )
+            chunks, albums = flat_parts(filtered)
+            parts: list = [("", [], album) for album in albums]
+            if (parts and len(chunks) == 1 and not caption_too_long(chunks[0][0])
+                    and takes_caption(albums[0][0])):  # a sticker, a round video: the text apart
+                parts[0] = (*chunks.pop(), albums[0])
+            parts += [(text, entities, None) for text, entities in chunks]
+            if not parts:
+                raise ValueError("the rich post has neither text nor media")
+            rest[:] = parts[1:]
+            text, entities, files = parts[0]
+            sent = await send_message(
+                self._client, entity=outgoing_chat, message=text, formatting_entities=entities,
+                file=files[0] if files and len(files) == 1 else files,
+                reply_to=reply_to, reply_to_topic_id=reply_to_topic_id,
+                link_preview=False,  # a rich post has none
+            )
+            return sent if isinstance(sent, list) else [sent]
+
+        def rows(sent: list) -> List[MirrorMessage]:
+            return [
+                MirrorMessage(
+                    original_id=filtered.id,
+                    original_channel=chat_id,
+                    mirror_id=m.id,
+                    mirror_channel=outgoing_chat,
+                    mirror_topic_id=config.to_topic_id,
+                    source_topic_id=config.from_topic_id,
+                    source_media_id=source_media,  # `media_key`: an edit keeps the copy's while it's the same
+                )
+                for m in sent if m is not None
+            ]
+
+        # A stale file_reference of its photos isn't refreshed: the refetch
+        # finds no `media` and fails the target (a retry fetches it anew).
+        first = await self._send_with_reference_refresh(
+            send=send_first,
+            apply_fresh_media=lambda _fresh: None,
+            kind="message",
+            outgoing_chat=outgoing_chat,
+            chat_id=chat_id,
+            ids=[filtered.id],
+            source_link=link,
+        )
+        if first is None:
+            return
+        await record(rows(first))
+        sent_rest: list = []
+        # Only the first part is the reply (if the post is one): the rest are
+        # in the target's topic, as a new post.
+        rest_reply_to, rest_reply_to_topic_id = self._resolve_reply_target(config, {}, outgoing_chat)
+        for text, entities, files in rest:
+            part = await self._send_tail_text(
+                outgoing_chat=outgoing_chat, text=text, entities=entities,
+                reply_to_id=rest_reply_to, reply_to_topic_id=rest_reply_to_topic_id,
+                what="rich post", context_suffix="",
+                file=files[0] if files and len(files) == 1 else files,
+                link_preview=False,
+            )
+            if part is not None:
+                sent_rest.extend(part if isinstance(part, list) else [part])
+        if sent_rest:
+            try:
+                await self._database.insert_batch(rows(sent_rest))
+            except Exception as e:
+                self._logger.error(
+                    f"{len(sent_rest)} message(s) of {link} sent but NOT tracked in DB: "
+                    f"{type(e).__name__}: {e}"
+                )
 
     async def _send_album_to(
         self: "EventProcessor",
@@ -1612,7 +1821,8 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
 
         # Resolve each distinct t.me link once for every mirror of this edit.
         link_cache: dict = {}
-        current_media_id = source_media_id(message.media)
+        # a rich post's: its `media_key` (its photos are in its blocks, not `media`)
+        current_media_id = media_key(message) if message.rich_message is not None else source_media_id(message.media)
         # Prevent `MediaPrevInvalidError`: The old media cannot be edited
         # with anything else (such as stickers or voice notes). Judged on the
         # source: a re-uploading filter (RestrictSavingContentBypassFilter)
@@ -1628,7 +1838,23 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
             )
         )
 
+        if (
+            not message.message
+            and isinstance(message.media, types.MessageMediaDocument)
+            and not takes_caption(message.media)
+        ):
+            # A sticker, a round video without text: its media not replaced — nothing to edit
+            # (and the copy's media dropped below, FooterFilter would give it a caption).
+            self._logger.info(f"[Edit message]: {message_link} is a sticker or a round video — nothing to edit")
+            return
+
+        def copy_key(m: MirrorMessage) -> Tuple[int, Optional[int], Optional[int]]:
+            return m.mirror_channel, m.mirror_topic_id, m.source_topic_id  # one direction's copy
+
+        regular_copies: Set[Tuple[int, Optional[int], Optional[int]]] = set()  # a rich post's, sent as regular
         for outgoing_message in outgoing_messages:
+            if copy_key(outgoing_message) in regular_copies:
+                continue  # another part of a copy already edited
             configs = self._chat_mapping[chat_id][outgoing_message.mirror_channel]
             configs_to_try = self._configs_to_try_for_topic(
                 configs,
@@ -1636,6 +1862,40 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
                 outgoing_message.mirror_topic_id,
                 lambda c: c.disable_edit,
             )
+            editing = next((c for c in configs_to_try if c.disable_edit is not True and c.mode != "forward"), None)
+            rich_copy = None
+            if message.rich_message is not None and editing is not None:
+                try:
+                    rich_copy = await self._rich_copy(outgoing_message)
+                except Exception as e:
+                    # As an edit's own error below: this copy only, not the rest.
+                    self._logger.error(
+                        f"Error while reading the copy {outgoing_message.mirror_channel}#"
+                        f"{outgoing_message.mirror_id} of {message_link}. {type(e).__name__}: {e}"
+                    )
+                    continue
+                if rich_copy is None:
+                    # Sent as a regular post (no Telegram Premium then): its texts.
+                    regular_copies.add(copy_key(outgoing_message))
+                    parts = [m for m in outgoing_messages if copy_key(m) == copy_key(outgoing_message)]
+                    try:
+                        await self._edit_regular_copy(chat_id, message, message_link, parts, editing, link_cache)
+                    except Exception as e:
+                        self._logger.error(
+                            f"Error while editing the copy {outgoing_message.mirror_channel}#"
+                            f"{outgoing_message.mirror_id} of {message_link}. {type(e).__name__}: {e}"
+                        )
+                    continue
+
+            # A rich copy's photos, as filtered at the send, while the post's are the same
+            # (as a regular copy's media below): not downloaded, stamped and uploaded again.
+            kept_media = None
+            if (
+                rich_copy is not None
+                and outgoing_message.source_media_id is not None
+                and outgoing_message.source_media_id == current_media_id
+            ):
+                kept_media = [*rich_copy.rich_message.photos, *rich_copy.rich_message.documents]
 
             for config in configs_to_try:
                 if config.disable_edit is True or config.mode == "forward":
@@ -1662,8 +1922,9 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
                         message_copy, chat_id, outgoing_message.mirror_channel,
                         config.fallback_link_url, link_cache, config.to_topic_id,
                     )
-                    filter_action, filtered_message = await config.filters.process(
-                        message_copy, events.MessageEdited.Event
+                    filter_action, filtered_message = await self._filter(
+                        config, message_copy, events.MessageEdited.Event,
+                        outgoing_message.mirror_channel, kept_media,
                     )
                 except FLOOD_ERRORS as e:
                     # Same give-up-on-this-message reasoning as the _do_edit()
@@ -1708,6 +1969,14 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
                     sends_file = edit_media_allowed and filtered_message.media is not None
 
                     async def _edit(text, entities):
+                        if filtered_message.rich_message is not None:
+                            await self._client(functions.messages.EditMessageRequest(
+                                peer=outgoing_message.mirror_channel,
+                                id=outgoing_message.mirror_id,
+                                message="",
+                                rich_message=to_input(filtered_message.rich_message),
+                            ))
+                            return
                         await self._client.edit_message(
                             entity=outgoing_message.mirror_channel,
                             message=outgoing_message.mirror_id,
@@ -1722,7 +1991,11 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
                         )
 
                     try:
-                        await _edit(filtered_message.message, filtered_message.entities)
+                        if isinstance(message.media, (type(None), types.MessageMediaWebPage)):
+                            # a text over the limit: its first part, as it was sent (`_send_message_to`)
+                            await _edit(*text_parts(filtered_message.message, filtered_message.entities)[0])
+                        else:  # a caption: whole, as sent (too long — below)
+                            await _edit(filtered_message.message, filtered_message.entities)
                     except errors.MediaCaptionTooLongError:
                         # The new caption doesn't fit. Keep whatever caption
                         # the mirror holds now — empty for one sent via the
@@ -1754,7 +2027,7 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
                     # The mirror now carries the new source media: record it so
                     # the next caption-only edit is recognised as one.
                     if (
-                        sends_file
+                        (sends_file or filtered_message.rich_message is not None)
                         and current_media_id is not None
                         and current_media_id != outgoing_message.source_media_id
                     ):
@@ -1840,6 +2113,70 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
                     break
 
                 break  # edit each mirror message once regardless of how many configs exist
+
+    async def _as_sent(
+        self: "EventProcessor", message: EventMessage, chat_id: int, channel: int,
+        config: DirectionConfig, link_cache: dict, to_topic_id: Optional[int], event_type,
+    ) -> Optional[EventMessage]:
+        """A rich post as it was sent to `channel` (`_send_message_to`, `_filter`):
+        its links rewritten, its text flattened, through `config`'s filters (a
+        footer in its text and blocks…). No media: nothing re-uploaded. None:
+        the filters skip it. For the edit and the history's link pass of a copy."""
+        post = self.copy_message(message)
+        await self._rewrite_links(post, chat_id, channel, config.fallback_link_url, link_cache, to_topic_id)
+        post.message, post.entities = flatten(post.rich_message)
+        action, post = await config.filters.process(post, event_type)
+        if action is FilterAction.DISCARD:
+            return None
+        assert not isinstance(post, list)  # one message in, one out
+        return post
+
+    async def _edit_regular_copy(
+        self: "EventProcessor", chat_id: int, message: EventMessage, message_link: str,
+        parts: List[MirrorMessage], config: DirectionConfig, link_cache: dict,
+    ) -> None:
+        """`edit_message` for a rich post's copy sent as a regular one
+        (`_send_rich_to`; `parts`: its rows): each of its texts that differs
+        made the edited post's, its photos left as they are. Left as is when
+        its texts don't pair with the post's (`richmessage.text_edits`)."""
+        channel = parts[0].mirror_channel
+        post = await self._as_sent(
+            message, chat_id, channel, config, link_cache, config.to_topic_id, events.MessageEdited.Event,
+        )
+        if post is None:
+            return
+        copy = [c for c in await self._client.get_messages(channel, ids=sorted(m.mirror_id for m in parts)) if c]
+        if not copy:
+            self._logger.info(f"[Edit message]: the copy of {message_link} in chat#{channel} is gone — not edited")
+            return
+        edits = text_edits(post, copy)
+        if edits is None:
+            self._logger.info(
+                f"[Edit message]: {message_link} is a rich post, its copy in chat#{channel} "
+                f"is a regular one of other parts — not edited"
+            )
+            return
+        for part, text, entities in edits:
+            try:
+                await self._client.edit_message(
+                    entity=channel, message=part.id, text=text, formatting_entities=entities,
+                    link_preview=isinstance(part.media, types.MessageMediaWebPage),
+                )
+            except errors.MessageNotModifiedError:
+                pass  # differed only in what Telegram makes of a text itself
+            except errors.MediaCaptionTooLongError:
+                # The album's caption the text was sent as: it outgrew it. Kept as
+                # it is, as a regular post's (`edit_message`); its other parts edited.
+                self._logger.warning(
+                    f"[Edit message]: {message_link}'s text no longer fits the caption of "
+                    f"chat#{channel}#{part.id} — that part not edited"
+                )
+
+    async def _rich_copy(self: "EventProcessor", mirror: MirrorMessage) -> Optional[types.Message]:
+        """`mirror`'s message when it's a rich copy (Telegram Premium), else None
+        (a regular one, or gone)."""
+        copy = await self._client.get_messages(mirror.mirror_channel, ids=mirror.mirror_id)
+        return copy if copy is not None and copy.rich_message is not None else None
 
     @__handle_exceptions
     async def delete_message(

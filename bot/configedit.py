@@ -102,7 +102,13 @@ def toggle_global(data: Any, key: str) -> None:
     if key in ("disable_edit", "disable_delete"):
         data[key] = not bool(data.get(key, False))
     elif key == "mode":
-        data[key] = "forward" if data.get(key, "copy") == "copy" else "copy"
+        mode = "forward" if data.get(key, "copy") == "copy" else "copy"
+        # A direction's own footer under the project's forward: telemirror.config refuses it.
+        own = [str(i + 1) for i, d in enumerate(data.get("directions") or [])
+               if mode == "forward" and "mode" not in d and d.get("footer")]
+        if own:
+            raise ConfigError("footer_forward", ", ".join(own))
+        data[key] = mode
     else:
         raise ValueError(key)
 
@@ -140,9 +146,9 @@ def set_direction_refs(data: Any, index: int, fp: str, side: str, refs: list[str
 
 
 def set_direction_value(data: Any, index: int, fp: str, key: str, value: Any) -> None:
-    """``send_delay`` (float), ``past_mode`` (mapping) or ``fallback_link_url``;
-    None removes the key (the direction then inherits the default)."""
-    if key not in ("send_delay", "past_mode", "fallback_link_url"):
+    """``send_delay`` (float), ``past_mode`` (mapping), ``fallback_link_url`` or
+    ``footer`` ("" — none); None removes the key (the direction then inherits the default)."""
+    if key not in ("send_delay", "past_mode", "fallback_link_url", "footer"):
         raise ValueError(key)
     d = direction_at(data, index, fp)
     if value is None:
@@ -254,7 +260,7 @@ def history_of(d: Any) -> Optional[dict]:
     return {k: v for k, v in pm.items() if k not in _PACE_KEYS} or None
 
 
-GLOBAL_VALUE_KEYS = ("broadcast_channel", "broadcast_targets", "fallback_link_url", "dedup_hours")
+GLOBAL_VALUE_KEYS = ("broadcast_channel", "broadcast_targets", "fallback_link_url", "dedup_hours", "footer")
 
 
 def set_global_value(data: Any, key: str, value: Any) -> None:

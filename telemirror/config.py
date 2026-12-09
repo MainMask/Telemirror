@@ -20,6 +20,7 @@ from telemirror.messagefilters import (
     WatermarkRemovalFilter,
 )
 from telemirror import messagefilters
+from telemirror.messagefilters.messagefilters import FooterFilter
 from telemirror.directions import DirectionConfig, PastModeConfig
 from telemirror.misc.dsn import env_dsn
 from telemirror.misc.jsession import load_jsession
@@ -253,11 +254,11 @@ _LIVE_SEND_DELAY: float = config("SEND_DELAY", default=0.5, cast=float)
 # never taught — is refused instead of silently ignored.
 _TOP_KEYS = {
     "directions", "filters", "mode", "disable_delete", "disable_edit",
-    "fallback_link_url", "dedup_hours", "broadcast_channel", "broadcast_targets",
+    "fallback_link_url", "dedup_hours", "broadcast_channel", "broadcast_targets", "footer",
 }
 _DIRECTION_KEYS = {
     "from", "to", "filters", "mode", "disable_delete", "disable_edit",
-    "past_mode", "send_delay", "fallback_link_url", "dedup_hours",
+    "past_mode", "send_delay", "fallback_link_url", "dedup_hours", "footer",
 }
 _PAST_MODE_KEYS = {"send_delay", "since_date", "last_n", "full_history", "drip"}
 
@@ -394,6 +395,19 @@ default_filters = build_filters(
     yaml_config.get("filters", None), EmptyMessageFilter()
 )
 
+
+def with_footer(filters: MessageFilter, footer: Any, context: str) -> MessageFilter:
+    """``footer:`` (a direction's own, else the project's; "" — none): a
+    FooterFilter after every filter, the common ones staying common."""
+    if footer is None or footer == "":
+        return filters
+    if not isinstance(footer, str):
+        raise ValueError(f"{context}: footer must be text, got {footer!r}")
+    return CompositeMessageFilter(
+        [*(f for f in _flat(filters) if not isinstance(f, EmptyMessageFilter)), FooterFilter(footer)]
+    )
+
+
 for direction in yaml_config["directions"]:
     if not isinstance(direction, dict):
         raise ValueError(f"{YAML_CONFIG_FILE}: a direction is a mapping with from: and to:, got {direction!r}")
@@ -403,8 +417,12 @@ for direction in yaml_config["directions"]:
     # Built once per direction (not per source/target pair), so every pair
     # shares one filter instance — and its ReuploadCache — the same way
     # directions without their own `filters:` share `default_filters`.
-    _direction_filters = build_filters(
-        direction.get("filters", None), default_filters
+    _direction_filters = with_footer(
+        build_filters(direction.get("filters", None), default_filters),
+        # A forward copies nothing: the project's isn't for it (its own is refused).
+        direction.get("footer", None if direction.get("mode", yaml_config.get("mode")) == "forward"
+                      else yaml_config.get("footer")),
+        f"direction from {direction.get('from')}",
     )
 
     for source in sources:

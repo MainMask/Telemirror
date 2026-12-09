@@ -197,3 +197,15 @@ def test_deleted_mirror_gets_no_keeping_caption_warning(caplog):
     assert client.reads == 1
     assert "keeping the mirror's current caption" not in caplog.text
     assert "Error while editing message" in caplog.text
+
+
+def test_a_caption_over_the_text_limit_is_edited_whole():
+    """Not cut to 4096, as a text post's: a caption is sent whole (or split), so is edited."""
+    client = _CaptionLimitClient()
+    proc = _processor(client)
+    msg = make_message("x" * 5000, media=_photo())
+    msg.id = 100
+
+    run(proc.edit_message(SOURCE, msg, "link"))
+
+    assert len(client.edits[0]["text"]) == 5000

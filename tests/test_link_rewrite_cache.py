@@ -84,14 +84,15 @@ def test_link_resolution_is_cached_across_fanout(monkeypatch):
 
 
 def test_ambiguous_topic_mirrors_are_not_guessed():
-    """A referenced message mirrored twice into the same channel (reached via
-    two topic-scoped configs — binding_id has no topic column) must not be
-    rewritten to an arbitrary one of those mirror ids: the fallback is used
-    instead, same "leave out rather than guess" rule as _reply_target_mirrors.
+    """A referenced message mirrored twice into the same channel and topic
+    by two directions (their source topics differ) must not be rewritten to
+    an arbitrary one of those mirror ids: the fallback is used instead, same
+    "leave out rather than guess" rule as _reply_target_mirrors. (Rows of one
+    direction are one copy in parts: its first stands for it.)
     """
     db = run(InMemoryDatabase())
     run(db.insert_batch([MirrorMessage(5, REF, 500, REF_MIRROR)]))
-    run(db.insert_batch([MirrorMessage(5, REF, 501, REF_MIRROR)]))
+    run(db.insert_batch([MirrorMessage(5, REF, 501, REF_MIRROR, source_topic_id=7)]))
 
     proc = EventProcessor(
         chat_mapping={REF: {REF_MIRROR: [_cfg()]}},

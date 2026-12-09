@@ -10,6 +10,7 @@ import warnings
 from telethon import TelegramClient, errors, functions, hints, types, utils
 
 from telemirror.misc.lrucache import LRUCache
+from telemirror.richmessage import to_input
 
 # A re-uploading filter's album items (`InputMediaUploaded*`: one upload handle
 # per source item, reused by every target of a fan-out) → the InputMedia their
@@ -303,16 +304,19 @@ async def send_message(
                 invert_media=invert_media,
             )
 
+        # A rich post (``telemirror.richmessage``) has no text of its own.
+        rich = message.rich_message
         request = functions.messages.SendMessageRequest(
             peer=entity,
-            message=message.message or "",
+            message="" if rich else message.message or "",
+            rich_message=to_input(rich) if rich else None,
             silent=silent,
             background=background,
             reply_to=None
             if reply_to is None
             else types.InputReplyToMessage(reply_to, reply_to_topic_id),
             reply_markup=markup,
-            entities=message.entities,
+            entities=None if rich else message.entities,
             clear_draft=clear_draft,
             no_webpage=not isinstance(message.media, types.MessageMediaWebPage),
             schedule_date=schedule,
@@ -320,7 +324,7 @@ async def send_message(
             effect=message_effect_id,
             invert_media=invert_media,
         )
-        message = message.message
+        message = request.message
     else:
         if formatting_entities is None:
             message, formatting_entities = await client._parse_message_text(

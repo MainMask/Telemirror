@@ -1,5 +1,6 @@
+import copy
 import re
-from typing import Optional, Set, Type, Union
+from typing import Optional, Set, Tuple, Type, Union
 from urllib.parse import parse_qsl, urlencode
 
 from telethon import events, types, utils
@@ -7,6 +8,7 @@ from telethon import events, types, utils
 from ..hints import EventAlbumMessage, EventEntity, EventLike, EventMessage
 from ..misc.lrucache import LRUCache
 from ..misc.urlmatcher import UrlMatcher
+from ..richmessage import cut_blocks, flatten, flatten_text, links_of, map_texts, media_ids, paragraphs, text_of, walk
 from ..mixins import (
     ChannelName,
     MappedChannelName,
@@ -96,6 +98,9 @@ class SkipUrlFilter(MessageFilter):
             ):
                 return FilterResult(FilterAction.DISCARD, message)
 
+        if any(self._skip_mention or not link.startswith("@") for link in links_of(message)):
+            return FilterResult(FilterAction.DISCARD, message)
+
         return FilterResult(FilterAction.CONTINUE, message)
 
 
@@ -150,6 +155,8 @@ class UrlMessageFilter(UpdateEntitiesParams, MessageFilter):
     async def _process_message(
         self, message: EventMessage, event_type: Type[EventLike]
     ) -> FilterResult[EventMessage]:
+        if message.rich_message is not None:  # its copy as one: its blocks alike
+            self._process_rich(message.rich_message)
         filtered_text = utils.add_surrogate(message.message or "")
         filtered_entities = list[types.TypeMessageEntity]()
 
@@ -228,6 +235,43 @@ class UrlMessageFilter(UpdateEntitiesParams, MessageFilter):
         message.message = utils.del_surrogate(filtered_text)
 
         return FilterResult(FilterAction.CONTINUE, message)
+
+    def _process_rich(self, rich: types.RichMessage) -> None:
+        """`rich`'s blocks as a text's entities above: a link or a mention by
+        the placeholder, a link of a text (a button's too) dropped, its text
+        kept; a URL in a plain text by the placeholder. A button row's
+        button of such a link is left out."""
+        placeholder = utils.del_surrogate(self._placeholder)
+
+        def change(text):
+            plain = flatten_text(text)[0]
+            if (
+                (isinstance(text, types.TextAutoUrl) and self._url_matcher.match(plain))
+                or (isinstance(text, types.TextMention) and self._match_mention(plain))
+                or (isinstance(text, types.TextUrl) and self._mention_blacklist is not None
+                    and self._match_mention(plain))
+            ):
+                return types.TextPlain(placeholder)
+            if (
+                (self._filter_by_id_mention and isinstance(text, types.TextMentionName))
+                or (isinstance(text, types.TextUrl) and self._url_matcher.match(text.url))
+                or (isinstance(text, types.TextButton) and isinstance(text.type, types.InlineButtonTypeUrl)
+                    and self._url_matcher.match(text.type.url))
+            ):
+                return text.text
+            if isinstance(text, types.TextPlain):
+                surrogate = utils.add_surrogate(text.text)
+                spans = self._url_matcher.search(surrogate)
+                for start, end in reversed(spans):
+                    surrogate = surrogate[:start] + self._placeholder + surrogate[end:]
+                return types.TextPlain(utils.del_surrogate(surrogate)) if spans else None
+            return None
+
+        map_texts(rich.blocks, change)
+        for row in walk(rich.blocks):
+            if isinstance(row, types.PageBlockButtonRow):
+                row.buttons = [b for b in row.buttons if not (
+                    isinstance(b.type, types.InlineButtonTypeUrl) and self._url_matcher.match(b.type.url))]
 
     def _match_mention(self, mention: str) -> bool:
         if self._filter_mention is not None:
@@ -356,6 +400,9 @@ class ForwardFormatFilter(ChannelName, MessageLink, UpdateEntitiesParams, Messag
         pre_formatted_text, pre_formatted_entities = self._parser.parse(
             pre_formatted_message
         )
+        if message.rich_message is not None:  # its copy as one: paragraphs around its blocks
+            head, tail = self._around(pre_formatted_text, pre_formatted_entities)
+            message.rich_message.blocks = [*head, *message.rich_message.blocks, *tail]
 
         # In UTF-16 units, like every Telegram entity offset: an astral emoji
         # (e.g. 🚀) before the placeholder is 2 units, not 1 code point.
@@ -397,6 +444,26 @@ class ForwardFormatFilter(ChannelName, MessageLink, UpdateEntitiesParams, Messag
         )
 
         return FilterResult(FilterAction.CONTINUE, message)
+
+    def _around(self, text: str, entities: list) -> Tuple[list, list]:
+        """The formatted `text` (with entities) before and after its message
+        placeholder, as a rich post's paragraphs. An entity around the
+        placeholder (``**{message_text}**``) is kept on its parts alone."""
+        s = utils.add_surrogate(text)
+        start = s.find(self.MESSAGE_PLACEHOLDER)
+        end = start + len(self.MESSAGE_PLACEHOLDER)
+
+        def part(a: int, b: int) -> list:
+            cut = []
+            for e in entities:
+                lo, hi = max(e.offset, a), min(e.offset + e.length, b)
+                if lo < hi:
+                    e = copy.copy(e)
+                    e.offset, e.length = lo - a, hi - lo
+                    cut.append(e)
+            return paragraphs(utils.del_surrogate(s[a:b]), cut)
+
+        return part(0, start), part(end, len(s))
 
     async def _carries_header(self, message: EventMessage) -> bool:
         """Whether this empty album item got the header at send time: the
@@ -462,6 +529,55 @@ class MappedNameForwardFormat(MappedChannelName, ForwardFormatFilter):
         ForwardFormatFilter.__init__(self, format)
 
 
+class FooterFilter(ForwardFormatFilter):
+    """A footer (markdown) under every post: after its text, apart by an empty
+    line; alone on a post without one (a photo without a caption), but on
+    media that takes none (a sticker, a round video, a poll, dice…); a rich
+    post's (``telemirror.richmessage``) also as paragraphs after its blocks. Built from
+    the config's ``footer:`` (``telemirror.config``), the last of the filters.
+
+    Args:
+        text (str): The footer, e.g. ``🤝 [OTC](https://t.me/otc)``; without
+            ``{`` and ``}`` (ForwardFormatFilter's placeholders).
+    """
+
+    def __init__(self, text: str) -> None:
+        if "{" in text or "}" in text:
+            raise ValueError(f"footer: {{ and }} aren't allowed in it, got {text!r}")
+        super().__init__(self.MESSAGE_PLACEHOLDER + "\n\n" + text)
+        self._alone = ForwardFormatFilter(self.MESSAGE_PLACEHOLDER + text)
+
+    async def _process_message(
+        self, message: EventMessage, event_type: Type[EventLike]
+    ) -> FilterResult[EventMessage]:
+        if not message.message:
+            if message.rich_message is None and not takes_caption(message.media):
+                return FilterResult(FilterAction.CONTINUE, message)
+            return await self._alone._process_message(message, event_type)
+        return await super()._process_message(message, event_type)
+
+
+def takes_caption(media) -> bool:
+    """A photo or a file (a video, a voice note…), but a sticker or a round video.
+    The media as a re-uploading filter left it too (WatermarkRemovalFilter…: a
+    photo an upload handle, a document an uploaded one), or a rich post's
+    photo or document (``telemirror.richmessage``).
+    None: an edit's, whose copy keeps its media (`EventProcessor.edit_message`)."""
+    if isinstance(media, types.MessageMediaDocument):
+        media = media.document
+        if not isinstance(media, types.Document):
+            return False
+    if media is None or isinstance(media, (
+        types.MessageMediaPhoto, types.Photo, types.InputFile, types.InputFileBig, types.InputMediaUploadedPhoto,
+    )):
+        return True
+    return isinstance(media, (types.Document, types.InputMediaUploadedDocument)) and not any(
+        isinstance(a, types.DocumentAttributeSticker)
+        or (isinstance(a, types.DocumentAttributeVideo) and a.round_message)
+        for a in media.attributes
+    )
+
+
 class KeywordReplaceFilter(UpdateEntitiesParams, MessageFilter):
     """Filter that maps keywords
     Args:
@@ -498,6 +614,13 @@ class KeywordReplaceFilter(UpdateEntitiesParams, MessageFilter):
     async def _process_message(
         self, message: EventMessage, event_type: Type[EventLike]
     ) -> FilterResult[EventMessage]:
+        if message.rich_message is not None:  # its copy as one: each text of its blocks
+            for node in walk(message.rich_message.blocks):
+                if isinstance(node, (types.TextPlain, types.TextWithEntities)):
+                    for regex, replacement, is_regex in self._rules:
+                        node.text = self._apply_rule(
+                            regex, replacement, is_regex, node.text, getattr(node, "entities", [])
+                        )
         if not message.message:
             return FilterResult(FilterAction.CONTINUE, message)
 
@@ -599,28 +722,16 @@ class StripFooterFilter(MessageFilter):
     async def _process_message(
         self, message: EventMessage, event_type: Type[EventLike]
     ) -> FilterResult[EventMessage]:
+        if message.rich_message is not None:  # its copy as one: its last paragraphs
+            self._process_rich(message.rich_message)
         if not message.message:
             return FilterResult(FilterAction.CONTINUE, message)
         text = utils.add_surrogate(message.message)  # the entities' UTF-16 coordinates
         entities = message.entities or []
-        cut, links, pos = len(text), 0, len(text)
-        while pos > 0 and links < self._max_lines:
-            start = text.rfind("\n", 0, pos) + 1
-            line = utils.del_surrogate(text[start:pos])
-            has_link = bool(_FOOTER_LINK.search(line)) or any(
-                isinstance(e, _FOOTER_ENTITIES) and e.offset < pos and e.offset + e.length > start
-                for e in entities
-            )
-            if has_link and len(line.strip()) <= _FOOTER_LINE_MAX:
-                links += 1
-                cut = start
-            elif any(ch.isalnum() for ch in line):
-                break
-            elif links and line.strip():  # a separator above a cut line goes with it
-                cut = start
-            pos = start - 1
+        cut = self._cut(text, entities)
         keep = len(text[:cut].rstrip())
-        no_media = message.media is None or isinstance(message.media, types.MessageMediaWebPage)
+        no_media = (message.media is None or isinstance(message.media, types.MessageMediaWebPage)) and not (
+            media_ids(message))  # a rich post's photos are its media
         if cut == len(text) or (keep == 0 and no_media):
             return FilterResult(FilterAction.CONTINUE, message)
 
@@ -645,6 +756,38 @@ class StripFooterFilter(MessageFilter):
         message.entities = kept
         message.message = utils.del_surrogate(text[:keep])
         return FilterResult(FilterAction.CONTINUE, message)
+
+    def _cut(self, text: str, entities: list) -> int:
+        """Where `text`'s tail starts (`len(text)` — none): a surrogate text and
+        its entities."""
+        cut, links, pos = len(text), 0, len(text)
+        while pos > 0 and links < self._max_lines:
+            start = text.rfind("\n", 0, pos) + 1
+            line = utils.del_surrogate(text[start:pos])
+            has_link = bool(_FOOTER_LINK.search(line)) or any(
+                isinstance(e, _FOOTER_ENTITIES) and e.offset < pos and e.offset + e.length > start
+                for e in entities
+            )
+            if has_link and len(line.strip()) <= _FOOTER_LINE_MAX:
+                links += 1
+                cut = start
+            elif any(ch.isalnum() for ch in line):
+                break
+            elif links and line.strip():  # a separator above a cut line goes with it
+                cut = start
+            pos = start - 1
+        return cut
+
+    def _process_rich(self, rich: types.RichMessage) -> None:
+        """`rich`'s tail as a text's (`flatten`'s): its last paragraphs of it
+        (`cut_blocks`; one that holds more than the tail stays whole). One of
+        nothing but the tail and no photos stays as it is."""
+        text, entities = flatten(rich)
+        text = utils.add_surrogate(text)
+        cut = self._cut(text, entities)
+        if cut == len(text) or (len(text[:cut].rstrip()) == 0 and not (rich.photos or rich.documents)):
+            return
+        cut_blocks(rich, cut)
 
 
 class SkipWithKeywordsFilter(MessageFilter):
@@ -675,7 +818,7 @@ class SkipWithKeywordsFilter(MessageFilter):
     ) -> FilterResult[EventMessage]:
         return FilterResult(
             FilterAction.CONTINUE
-            if self._lookup_regex.search(message.message or "") is None
+            if self._lookup_regex.search(text_of(message)) is None
             else FilterAction.DISCARD,
             message,
         )
@@ -693,7 +836,7 @@ class AllowWithKeywordsFilter(SkipWithKeywordsFilter):
     ) -> FilterResult[EventMessage]:
         return FilterResult(
             FilterAction.CONTINUE
-            if self._lookup_regex.search(message.message or "") is not None
+            if self._lookup_regex.search(text_of(message)) is not None
             else FilterAction.DISCARD,
             message,
         )
@@ -703,7 +846,7 @@ class AllowWithKeywordsFilter(SkipWithKeywordsFilter):
     ) -> FilterResult[EventAlbumMessage]:
         """An album's caption is on one item, the rest have no text: it passes
         when any item has a keyword (not only when every one does)."""
-        found = any(self._lookup_regex.search(m.message or "") for m in album)
+        found = any(self._lookup_regex.search(text_of(m)) for m in album)
         return FilterResult(FilterAction.CONTINUE if found else FilterAction.DISCARD, album)
 
 
@@ -712,6 +855,7 @@ class SkipWithUrlFilter(MessageFilter):
 
     Checks MessageMediaWebPage (link preview URL), MessageEntityTextUrl (entity.url),
     MessageEntityUrl (bare URL text), and MessageEntityMention (@username).
+    A rich post's links and @mentions (``richmessage.links_of``) alike.
     Matching is case-insensitive, scheme-independent, and prefix-based
     (e.g. blacklisting "t.me/channel" also blocks "t.me/channel/42").
     Every link form that opens the same chat — telegram.me / telegram.dog /
@@ -781,6 +925,9 @@ class SkipWithUrlFilter(MessageFilter):
                 )
                 if mention.lstrip("@").lower() in self._usernames:
                     return FilterResult(FilterAction.DISCARD, message)
+        for link in links_of(message):  # a rich post's
+            if link.lstrip("@").lower() in self._usernames if link.startswith("@") else self._matches(link):
+                return FilterResult(FilterAction.DISCARD, message)
         return FilterResult(FilterAction.CONTINUE, message)
 
 

@@ -17,7 +17,7 @@ from functools import partial
 from time import monotonic
 from typing import Awaitable, Callable, Dict, List, Optional, Tuple, Union
 
-from telethon import TelegramClient, errors, events
+from telethon import TelegramClient, errors, events, functions
 from telethon.tl import types
 
 from telemirror.account import open_account
@@ -27,6 +27,7 @@ from telemirror.messagefilters import FilterAction, MediaDownloadError
 from telemirror.mirroring import LINK_UNRESOLVED, EventProcessor, SendLater, caption_too_long
 from telemirror.misc.links import private_message_link
 from telemirror.notify import BotNotifier
+from telemirror.richmessage import replace_urls, text_edits, text_parts, to_input, urls_of
 from telemirror.misc.log_setup import setup_stdout_logger
 from telemirror.misc import sdnotify
 from telemirror.misc.message_groups import iter_message_groups
@@ -721,6 +722,19 @@ async def _edit_links_pass(
             # (mirror, text, entities, the source's edit_date) the mirror should now carry.
             planned: List[Tuple[MirrorMessage, str, list, Optional[datetime]]] = []
             for src_msg in src_batch:
+                if src_msg is not None and src_msg.rich_message is not None:
+                    fixed, done = await _fix_rich_links(
+                        client, processor, logger, prefix, source_id, target_id, src_msg,
+                        mirror_map[src_msg.id], copy_cfgs,
+                        {} if pair_link_cache is None else pair_link_cache,
+                        partial(_edited_since, client, source_id, src_msg.id, src_msg.edit_date)
+                        if beside_live else None,
+                        cfg.past_mode.send_delay,
+                    )
+                    edited += fixed
+                    complete = complete and done
+                    _forget_unresolved(pair_link_cache)
+                    continue
                 if not src_msg or not src_msg.entities:
                     continue
                 if not any(
@@ -787,15 +801,13 @@ async def _edit_links_pass(
                     # A single message in → a single message back (see
                     # EventProcessor.edit_message).
                     assert not isinstance(filtered, list)
-                    planned.append(
-                        (mirror, filtered.message or "", filtered.entities or [], src_msg.edit_date)
-                    )
-                if pair_link_cache is not None:
-                    # A transient failure to resolve the username (a fallback
-                    # link) stays this post's own: the next post with that URL
-                    # looks it up again.
-                    for url in [u for u, v in pair_link_cache.items() if v is LINK_UNRESOLVED]:
-                        del pair_link_cache[url]
+                    text, entities = filtered.message or "", filtered.entities or []
+                    if isinstance(src_msg.media, (type(None), types.MessageMediaWebPage)):
+                        # A text over the limit (a footer made it longer) was sent
+                        # in parts, the first one tracked (`_send_message_to`).
+                        text, entities = text_parts(text, entities)[0]
+                    planned.append((mirror, text, list(entities or []), src_msg.edit_date))
+                _forget_unresolved(pair_link_cache)
 
             if not planned:
                 continue
@@ -839,14 +851,17 @@ async def _edit_links_pass(
                     if edited_since is not None and await edited_since():
                         continue
                     await _edit_waiting_out_flood(
-                        client, logger, prefix, edited_since,
-                        entity=target_id,
-                        message=mirror.mirror_id,
-                        text=text,
-                        formatting_entities=entities,
-                        # Keep the mirror's own preview state: Telethon's
-                        # default (True) would add one to a mirror without it.
-                        link_preview=isinstance(cur.media, types.MessageMediaWebPage),
+                        logger, prefix, edited_since,
+                        partial(
+                            client.edit_message,
+                            entity=target_id,
+                            message=mirror.mirror_id,
+                            text=text,
+                            formatting_entities=entities,
+                            # Keep the mirror's own preview state: Telethon's
+                            # default (True) would add one to a mirror without it.
+                            link_preview=isinstance(cur.media, types.MessageMediaWebPage),
+                        ),
                     )
                     edited += 1
                     logger.info(f"{prefix}: fixed link in {mirror.original_id}→{mirror.mirror_id}")
@@ -865,6 +880,14 @@ async def _edit_links_pass(
     return complete
 
 
+def _forget_unresolved(pair_link_cache: Optional[dict]) -> None:
+    """A transient failure to resolve the username (a fallback link) stays
+    this post's own: the next post with that URL looks it up again."""
+    if pair_link_cache is not None:
+        for url in [u for u, v in pair_link_cache.items() if v is LINK_UNRESOLVED]:
+            del pair_link_cache[url]
+
+
 async def _edited_since(client: TelegramClient, source_id: int, message_id: int,
                         edit_date: Optional[datetime]) -> bool:
     """The link pass waits between edits (a FloodWait too): a source post
@@ -874,20 +897,104 @@ async def _edited_since(client: TelegramClient, source_id: int, message_id: int,
     return fresh is None or fresh.edit_date != edit_date
 
 
-async def _edit_waiting_out_flood(client: TelegramClient, logger: logging.Logger, prefix: str,
-                                  edited_since: Optional[Callable[[], Awaitable[bool]]], **kwargs) -> None:
-    """``client.edit_message``; a FloodWait over Telethon's own threshold (it
+async def _edit_waiting_out_flood(logger: logging.Logger, prefix: str,
+                                  edited_since: Optional[Callable[[], Awaitable[bool]]],
+                                  edit: Callable[[], Awaitable]) -> None:
+    """``edit()`` (an edit of a copy); a FloodWait over Telethon's own threshold (it
     sleeps through the shorter ones) is waited out once — this pass has no
     retry of its own, and skipping would leave the link unfixed for good —
     unless the source post was edited meanwhile (``edited_since``; None —
     no live mirror beside, nothing to check)."""
     try:
-        await client.edit_message(**kwargs)
+        await edit()
     except FLOOD_ERRORS as e:
         logger.warning(f"{prefix}: FloodWait {e.seconds}s while fixing links — waiting it out")
         await asyncio.sleep(e.seconds)
         if edited_since is None or not await edited_since():
-            await client.edit_message(**kwargs)
+            await edit()
+
+
+async def _fix_rich_links(
+    client: TelegramClient, processor: EventProcessor, logger: logging.Logger, prefix: str,
+    source_id: int, target_id: int, src_msg: types.Message, mirrors: List[MirrorMessage],
+    copy_cfgs: List[DirectionConfig], link_cache: dict,
+    edited_since: Optional[Callable[[], Awaitable[bool]]], send_delay: float,
+) -> Tuple[int, bool]:
+    """`_edit_links_pass` for a rich post (``telemirror.richmessage``): its
+    copies' links made the post's own, rewritten now. A rich copy (Telegram
+    Premium) keeps its blocks, photos and all, but the links; a regular one
+    (`flat_parts`, no Premium then) gets each of its texts that differs. Only
+    when a link is rewritten, as `_edit_links_pass`'s. A copy whose links or
+    texts don't pair with the post's (edited since) is left as is.
+    Returns (copies edited, complete — as `_edit_links_pass`'s)."""
+    if not urls_of(src_msg.rich_message.blocks):
+        return 0, True
+    edited, complete = 0, True
+    copies_of: Dict[Tuple[Optional[int], Optional[int]], List[MirrorMessage]] = {}
+    for m in mirrors:  # one copy per direction (topic pair), of one or more messages
+        copies_of.setdefault((m.source_topic_id, m.mirror_topic_id), []).append(m)
+    for (source_topic_id, mirror_topic_id), rows in copies_of.items():
+        mirror_cfg = EventProcessor._config_for_topic(
+            copy_cfgs, source_topic_id, mirror_topic_id, lambda c: False,
+        )
+        assert mirror_cfg is not None  # as `_edit_links_pass`'s
+        try:
+            post = await processor._as_sent(
+                src_msg, source_id, target_id, mirror_cfg, link_cache, mirror_topic_id, events.NewMessage.Event,
+            )
+        except Exception as e:  # as `_edit_links_pass`'s: this copy only
+            logger.warning(f"{prefix}: filter chain failed for the copy of {src_msg.id}: {type(e).__name__}: {e}")
+            continue
+        if post is None:
+            continue
+        rewritten = processor.copy_message(src_msg)  # before the filters (a header's links, cut ones…)
+        await processor._rewrite_links(
+            rewritten, source_id, target_id, mirror_cfg.fallback_link_url, link_cache, mirror_topic_id,
+        )
+        if urls_of(rewritten.rich_message.blocks) == urls_of(src_msg.rich_message.blocks):
+            continue  # no link this pass rewrites: as `_edit_links_pass`
+        try:
+            copy = [c for c in await client.get_messages(target_id, ids=sorted(r.mirror_id for r in rows)) if c]
+        except Exception as e:
+            logger.warning(f"{prefix}: failed to fetch the copy of {src_msg.id}: {e}")
+            complete = False
+            continue
+        edits: List[Tuple[int, Callable[[], Awaitable]]] = []
+        if len(copy) == 1 and copy[0].rich_message is not None:
+            urls, rich = urls_of(post.rich_message.blocks), copy[0].rich_message
+            if len(urls_of(rich.blocks)) != len(urls):
+                logger.warning(f"{prefix}: the copy {copy[0].id} of {src_msg.id} has other links, not fixed")
+                continue
+            if urls_of(rich.blocks) != urls:
+                replace_urls(rich.blocks, urls)
+                edits.append((copy[0].id, partial(client, functions.messages.EditMessageRequest(
+                    peer=target_id, id=copy[0].id, message="", rich_message=to_input(rich),
+                ))))
+        else:
+            changed = text_edits(post, copy)
+            if changed is None:
+                logger.warning(f"{prefix}: the copy of {src_msg.id} has other parts, not fixed")
+                continue
+            for c, text, entities in changed:
+                edits.append((c.id, partial(
+                    client.edit_message, entity=target_id, message=c.id, text=text,
+                    formatting_entities=entities,
+                    link_preview=isinstance(c.media, types.MessageMediaWebPage),
+                )))
+        for copy_id, edit in edits:
+            try:
+                if edited_since is not None and await edited_since():
+                    return edited, complete
+                await _edit_waiting_out_flood(logger, prefix, edited_since, edit)
+                edited += 1
+                logger.info(f"{prefix}: fixed link in {src_msg.id}→{copy_id}")
+                if send_delay:
+                    await asyncio.sleep(send_delay)
+            except Exception as e:
+                logger.warning(f"{prefix}: error editing {copy_id}: {type(e).__name__}: {e}")
+                if _is_transient(e) or isinstance(e, FLOOD_ERRORS):
+                    complete = False
+    return edited, complete
 
 
 def history_pairs(chat_mapping: dict, drip: bool) -> Dict[Tuple[int, int], List[DirectionConfig]]:

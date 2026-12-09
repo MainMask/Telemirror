@@ -13,6 +13,7 @@ from typing import Iterable, Optional
 
 from telemirror.hints import EventMessage
 from telemirror.messagefilters import source_media_id
+from telemirror.richmessage import media_ids, text_of
 
 MIN_TEXT = 20
 
@@ -20,8 +21,9 @@ MIN_TEXT = 20
 def fingerprint(messages: Iterable[EventMessage]) -> Optional[str]:
     """None: nothing to tell it by — never a repeat."""
     messages = list(messages)
-    text = " ".join(" ".join((m.message or "").lower().split()) for m in messages).strip()
-    media = sorted(mid for m in messages if (mid := source_media_id(m.media)) is not None)
+    text = " ".join(" ".join(text_of(m).lower().split()) for m in messages).strip()
+    media = sorted([mid for m in messages if (mid := source_media_id(m.media)) is not None]
+                   + [mid for m in messages for mid in media_ids(m)])
     if media:
         key = f"m:{','.join(map(str, media))}|t:{text}"
     elif len(text) >= MIN_TEXT:

@@ -65,7 +65,7 @@ def test_edit_media_allowed_is_false_for_sticker():
 
     run(proc.edit_message(SOURCE, msg, "link"))
 
-    assert client.edit_calls == [None]
+    assert client.edit_calls == []  # no text, its media not replaced: nothing to edit
 
 
 def _voice_media() -> types.MessageMediaDocument:

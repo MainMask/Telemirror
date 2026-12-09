@@ -273,7 +273,7 @@ async def _sync_forum_topics(client, donor_e, recip_e, *, enable_forum: bool) ->
     if enable_forum:
         print("    Enabling forum...")
         await safe_call(client,
-            lambda: client(ToggleForumRequest(channel=recip_e, enabled=True, tabs=False))
+            lambda: client(ToggleForumRequest(channel=recip_e, enabled=True, tabs=False, sidebar=False))
         )
 
     donor_topics = await fetch_all_topics(client, donor_e)

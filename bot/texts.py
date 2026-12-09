@@ -231,6 +231,9 @@ PICKED = "📇 Выбрано: <b>{title}</b>"
 PICK_LATE = "Канал сейчас не нужен — выбор не применён."
 PICK_CLOSED = "📇 Выбор из списка закрыт — внизу снова меню."
 NO_PROJECT = "⛔ Проект не найден — возможно, его удалили."
+# an alert (plain text): 📎 Подвал tapped on a direction that forwards
+FOOTER_FORWARD = (f"Это направление в режиме «{MODES['forward']}»: посты пересылаются как есть, "
+                  f"подвал к ним не добавить. Подвал есть только в режиме «{MODES['copy']}».")
 # an alert (plain text): a write tapped while the config can't be read
 CONFIG_BROKEN = f"⚠️ Файл настроек сейчас не читается — сначала исправьте его: {menu_path('cfg_get')}."
 CONFIRM_EXPIRED = "Подтверждение устарело — нажмите кнопку заново."
@@ -297,6 +300,10 @@ CONFIG_ERRORS = {
     "bad_item": "Значение пустое или длиннее 200 символов: <code>{detail}</code>. Каждое значение — с новой "
     "строки, до 200 символов.",
     "bad_text": "Слишком длинный текст (больше 1000 символов): <code>{detail}</code>",
+    "footer_forward": f"В режиме «{MODES['forward']}» посты пересылаются как есть, подвала у них нет, "
+    "а у направлений № {detail} свой подвал. Сначала уберите его: карточка направления → "
+    f"{title('dir_footer')} → <code>-</code> (как в проекте), потом переключите режим.",
+    "bad_footer": "В подвале не может быть фигурных скобок <code>{{</code> <code>}}</code>: <code>{detail}</code>",
     "bad_filter": "Этот фильтр меняется только в файле настроек: <code>{detail}</code>. Скачать файл: "
     f"{esc(menu_path('cfg_get'))}.",
     "bad_pair": "Нужна строка вида <code>что => на что</code>, например <code>купить => приобрести</code>, "

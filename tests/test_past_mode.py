@@ -1,6 +1,7 @@
 """Smoke coverage for telemirror.past: checkpoint integrity + the replay loop
 (grouping, checkpoint advance, buffer vs streaming)."""
 
+import dataclasses
 import logging
 
 import pytest
@@ -643,6 +644,54 @@ def test_edit_links_pass_retries_a_username_a_transient_error_failed():
         client, db, {(SRC, TGT): [_cfg(PastModeConfig(full_history=True, send_delay=0))]}, _LOG))
     assert client.lookups == 2
     assert [ents[0].url for _e, _m, _t, ents in client.edits] == [private_message_link(TGT, 907)]
+
+
+def test_edit_links_pass_retries_a_username_a_rich_post_failed():
+    """As above, the failed lookup was a rich post's: the next post looks again."""
+    db = run(InMemoryDatabase())
+    run(db.insert_batch([MirrorMessage(i, SRC, 900 + i, TGT) for i in (7, 10, 11)]))
+    link = types.TextUrl(text=types.TextPlain("link"), url="https://t.me/donor/7", webpage_id=0)
+    rich = types.Message(id=10, peer_id=types.PeerChannel(1), message="", rich_message=types.RichMessage(
+        blocks=[types.PageBlockParagraph(text=link)], photos=[], documents=[]))
+    regular = types.Message(id=11, peer_id=types.PeerChannel(1), message="link", entities=[
+        types.MessageEntityTextUrl(offset=0, length=4, url="https://t.me/donor/7")])
+
+    class Flaky(_EditFakeClient):
+        lookups = 0
+
+        async def get_entity(self, username):
+            self.lookups += 1
+            if self.lookups == 1:
+                raise ConnectionError("Cannot send requests while disconnected")
+            return types.PeerChannel(1111111111)  # SRC
+
+    client = Flaky([rich, regular])
+    run(past_mode._edit_links_pass(
+        client, db, {(SRC, TGT): [_cfg(PastModeConfig(full_history=True, send_delay=0))]}, _LOG))
+    assert client.lookups == 2
+
+
+def test_edit_links_pass_edits_the_first_part_of_a_text_over_the_limit():
+    """A footer took the text over 4096: it was sent in parts, the first one
+    tracked — the pass fixes that part, not the whole text (MESSAGE_TOO_LONG)."""
+    from telemirror.messagefilters.messagefilters import FooterFilter
+    from telemirror.misc.links import private_message_link
+    from telemirror.richmessage import TEXT_LIMIT
+
+    db = run(InMemoryDatabase())
+    run(db.insert_batch([MirrorMessage(10, SRC, 910, TGT), MirrorMessage(7, SRC, 907, TGT)]))
+    src_peer = -SRC - 1000000000000
+    linked = types.Message(id=10, peer_id=types.PeerChannel(1), message="link\n" + "x\n" * 2045, entities=[
+        types.MessageEntityTextUrl(offset=0, length=4, url=f"https://t.me/c/{src_peer}/7")])
+    cfg = dataclasses.replace(_cfg(PastModeConfig(full_history=True, send_delay=0)),
+                              filters=FooterFilter("[OTC](https://t.me/otc)"))
+    client = _EditFakeClient([linked])
+
+    run(past_mode._edit_links_pass(client, db, {(SRC, TGT): [cfg]}, _LOG))
+
+    ((_e, message_id, text, ents),) = client.edits
+    assert message_id == 910 and len(text) <= TEXT_LIMIT and not text.endswith("OTC")
+    assert ents[0].url == private_message_link(TGT, 907)
 
 
 def test_edit_links_pass_keeps_a_link_with_no_mirror_cached():

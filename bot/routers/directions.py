@@ -60,6 +60,8 @@ def own_settings(d: Any, data: Any) -> list:
         out.append(f"удаления {texts.on_off(not d['disable_delete'])}")
     if d.get("fallback_link_url"):
         out.append(f"запасная ссылка <code>{esc(d['fallback_link_url'])}</code>")
+    if "footer" in d:
+        out.append(f"подвал <code>{esc(d['footer'])}</code>" if d["footer"] else "без подвала")
     pm = d.get("past_mode")
     delays = [settings.REPLAY_DELAY_DEFAULT if v is None else v for v in configedit.replay_delays(data)]
     if isinstance(pm, dict) and pm.get("send_delay") is not None and len(set(delays)) > 1:  # as ⏪ tells
@@ -224,6 +226,7 @@ async def direction_view(message: Message, edit: bool, nav: NavCB, *, project: P
     if own := own_settings(d, info.data):
         lines.append(f"✳️ У этого направления в файле настроек свои: {', '.join(own)}.")
     titles = {"dir_delay": f"{title('dir_delay')}: " + ("по умолчанию" if delay is None else f"{delay} с"),
+              "dir_footer": f"{title('dir_footer')}: {footer_text(d)}",
               **{kind: f"{title(kind)}: {len(d.get(side) or [])}" for kind, side in SIDES.items()}}
     await show(message, edit, "dir", project, body="\n".join(lines), more=more, note=note,
                titles=titles, writable=info.writable, i=nav.i, pg=nav.pg, h=configedit.fingerprint(d))
@@ -292,6 +295,55 @@ async def set_delay(message: Message, state: FSMContext, raw: str, data: dict, p
     await save(message, False, project,
                lambda p: store.update(p, lambda cfg: configedit.set_direction_value(
                    cfg, data["i"], data["h"], "send_delay", delay)),
+               _card(project, data["i"], data["pg"]), deps)
+
+
+# ── 📎 Подвал: the direction's own footer ──────────────────────────────────
+
+FOOTER_ASK = ("Свой подвал этого направления — вместо подвала проекта.\n\n"
+              "Пришлите текст подвала. Ссылки делайте как в обычном сообщении Telegram или так: "
+              "<code>[OTC](https://t.me/otc)</code>.\n\n"
+              f"<code>{configparse.NO_FOOTER}</code> — без подвала в этом направлении.\n"
+              f"<code>{configparse.CLEAR}</code> — как в проекте.")
+
+
+def footer_text(d: Any) -> str:
+    if "footer" not in d:
+        return "как в проекте"
+    return "свой" if d["footer"] else "нет"
+
+
+@on_action(router, "dir_footer")
+async def on_footer(callback: CallbackQuery, callback_data: ActCB, project: Project, state: FSMContext) -> None:
+    cb = callback_data
+    if (d := await _tapped(callback, project, cb)) is None:
+        return
+    if d.get("mode", status.project_info(project).data.get("mode", "copy")) == "forward":
+        await callback.answer(texts.FOOTER_FORWARD, show_alert=True)  # config.py refuses its footer
+        return
+    current = f"<code>{esc(d['footer'])}</code>" if d.get("footer") else footer_text(d)
+    await start_form(
+        callback, state, Input.value,
+        f"{head(title('dir_footer'))} — направление № {cb.i + 1}, сейчас: {current}.\n\n{FOOTER_ASK}",
+        _card(project, cb.i, cb.pg),
+        data={"kind": "dir_footer", "p": project.key, "i": cb.i, "h": cb.h, "pg": cb.pg},
+    )
+
+
+@input_kind("dir_footer")
+async def set_footer(message: Message, state: FSMContext, raw: str, data: dict, project: Project,
+                     store: ConfigStore, deps: dict, **_) -> None:
+    footer: Optional[str]
+    if raw == configparse.CLEAR:
+        footer = None  # the project's
+    elif raw == configparse.NO_FOOTER:
+        footer = ""
+    else:
+        footer = configparse.parse_footer(message.text or "", message.entities)
+    await leave_form(message.chat.id, state)
+    await save(message, False, project,
+               lambda p: store.update(p, lambda cfg: configedit.set_direction_value(
+                   cfg, data["i"], data["h"], "footer", footer)),
                _card(project, data["i"], data["pg"]), deps)
 
 

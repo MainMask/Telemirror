@@ -31,6 +31,7 @@ from aiogram.types import (
     Document,
     InlineKeyboardMarkup,
     Message,
+    MessageEntity,
     MessageOriginChannel,
     MessageOriginUser,
     ReplyKeyboardMarkup,
@@ -649,6 +650,69 @@ def test_a_direction_card_shows_the_shared_settings_and_its_own(env):
     env.press("🗑 Да, удалить")
     assert env.data()["directions"] == []
     assert configstore.backup_path(env.live).exists()
+
+
+def test_footer_for_the_project_and_a_direction(env):
+    _open_card(env)
+    env.press("⚙️ Настройки проекта")
+    env.press("📎 Подвал")
+    # "OTC" made a link in Telegram, "Звёзды" typed as markdown
+    env.feed(message_update("🤝 OTC | [Звёзды](https://t.me/s)", entities=[
+        MessageEntity(type="text_link", offset=3, length=3, url="https://t.me/otc")]))
+    assert env.data()["footer"] == "🤝 [OTC](https://t.me/otc) | [Звёзды](https://t.me/s)"
+    env.press("📎 Подвал")
+    env.type("a {b}")
+    assert "фигурных скобок" in env.last_text()
+    assert env.data()["footer"].startswith("🤝")
+    env.type("-")
+    assert "footer" not in env.data()
+
+    env.press("⬅️ Назад")
+    env.press("🔀 Направления")
+    env.press("1. ")
+    assert "📎 Подвал: как в проекте" in env.labels()
+    env.press("📎 Подвал")
+    env.type("**своё**")
+    assert env.data()["directions"][0]["footer"] == "**своё**"
+    assert "📎 Подвал: свой" in env.labels()
+    env.press("📎 Подвал")
+    env.type("0")
+    assert env.data()["directions"][0]["footer"] == ""
+    assert "📎 Подвал: нет" in env.labels() and "без подвала" in env.last_text()
+    env.press("📎 Подвал")
+    env.type("-")
+    assert "footer" not in env.data()["directions"][0]
+
+
+def test_no_footer_asked_for_a_direction_that_forwards(env):
+    cfg = env.data()
+    cfg["directions"][0]["mode"] = "forward"
+    env.live.config_path.write_text(yaml.safe_dump(cfg, allow_unicode=True), encoding="utf-8")
+    _open_card(env)
+    env.press("🔀 Направления")
+    env.press("1. ")
+    env.press("📎 Подвал")
+    answer = env.session.of(AnswerCallbackQuery)[-1]
+    assert answer.show_alert and "«пересылка»" in answer.text
+    assert len(answer.text) <= 200  # Telegram's limit for an alert
+
+
+def test_no_forward_for_the_project_while_a_direction_has_its_own_footer(env):
+    cfg = env.data()
+    cfg["directions"][0]["footer"] = "своё"
+    env.live.config_path.write_text(yaml.safe_dump(cfg, allow_unicode=True), encoding="utf-8")
+    _open_card(env)
+    env.press("⚙️ Настройки проекта")
+    env.press("↔️ Как публиковать")
+    assert env.data().get("mode", "copy") == "copy"
+    assert "направлений № 1" in env.last_text() and "📎 Подвал" in env.last_text()
+
+    cfg = env.data()
+    cfg["directions"][0]["footer"] = ""  # none: nothing to refuse
+    env.live.config_path.write_text(yaml.safe_dump(cfg, allow_unicode=True), encoding="utf-8")
+    env.press("⬅️ Назад")
+    env.press("↔️ Как публиковать")
+    assert env.data()["mode"] == "forward"
 
 
 def test_find_a_direction_by_a_channels_name_or_id(env):

@@ -39,7 +39,7 @@ class MessageLink:
 class CopyEventMessage:
     def copy_message(self, message: EventMessage) -> EventMessage:
         """Copy message via constructor:
-        `message`, `entities` and `media` properties
+        `message`, `entities`, `media` and `rich_message` properties
         shouldn't be affected by changes from original message
 
         Args:
@@ -53,7 +53,7 @@ class CopyEventMessage:
         # Every field the constructor takes, so one Telethon adds isn't lost
         # (a fixed list missed offline, factcheck, rich_message…).
         cloned = EventMessage(**{
-            field: deepcopy(getattr(message, field, None)) if field in ("media", "entities")
+            field: deepcopy(getattr(message, field, None)) if field in ("media", "entities", "rich_message")
             else getattr(message, field, None)
             for field in _MESSAGE_FIELDS
         })

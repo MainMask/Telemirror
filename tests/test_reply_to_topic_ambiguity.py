@@ -39,8 +39,8 @@ def test_ambiguous_reply_target_across_topics_is_not_guessed(monkeypatch):
     different destination topics."""
     db = run(InMemoryDatabase())
 
-    # Seed as if the replied-to message was already mirrored into TARGET via
-    # both configs (topic 10's copy and topic 20's copy).
+    # Seed as if the replied-to message was already mirrored into TARGET by
+    # two directions with no recorded target topic (their source topics differ).
     run(
         db.insert_batch(
             [
@@ -50,7 +50,7 @@ def test_ambiguous_reply_target_across_topics_is_not_guessed(monkeypatch):
                 ),
                 MirrorMessage(
                     original_id=1, original_channel=SOURCE,
-                    mirror_id=222, mirror_channel=TARGET,
+                    mirror_id=222, mirror_channel=TARGET, source_topic_id=5,
                 ),
             ]
         )

@@ -8,12 +8,15 @@ written to a temp dir and selected through ``TELEMIRROR_PROJECTS_DIR`` /
 so these win over a local ``.env``. Subprocess tests inherit them.
 """
 
+import atexit
 import json
 import os
+import shutil
 import tempfile
 from pathlib import Path
 
 _root = Path(tempfile.mkdtemp(prefix="telemirror-tests-"))
+atexit.register(shutil.rmtree, _root, ignore_errors=True)  # at the session's end: subprocess tests use it till then
 (_root / "test").mkdir()
 (_root / "test.jsession").write_text(
     json.dumps({"auth_key": "test", "application": {"api_id": 12345, "api_hash": "test"}}),

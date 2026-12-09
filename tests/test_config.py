@@ -240,6 +240,47 @@ def test_direction_level_filters_are_built_once_per_direction(tmp_path):
     assert out.stdout.strip() == "1"
 
 
+def test_footer_project_wide_own_and_none(tmp_path):
+    """The project's footer goes after the common filters; a direction's own
+    replaces it, an empty one drops it; a forward one doesn't take it. The
+    common filters stay as they are."""
+    yaml_cfg = (
+        "footer: '🤝 [OTC](https://t.me/otc)'\n"
+        "filters:\n  - SkipWithKeywordsFilter: {keywords: !!set {foo: null}}\n"
+        "directions:\n"
+        "  - from: [-1001]\n    to: [-1002]\n"
+        "  - from: [-1003]\n    to: [-1004]\n    footer: 'own'\n"
+        "  - from: [-1005]\n    to: [-1006]\n    footer: ''\n"
+        "  - from: [-1007]\n    to: [-1008]\n    mode: forward\n"
+    )
+    probe = (
+        "from telemirror.config import CHAT_MAPPING as m\n"
+        "for s, t in ((-1001, -1002), (-1003, -1004), (-1005, -1006), (-1007, -1008)):\n"
+        "    f = m[s][t][0].filters\n"
+        "    fs = getattr(f, 'filters', [f])\n"
+        "    print(repr([type(x).__name__ for x in fs]), repr(getattr(fs[-1], '_format', None)))\n"
+    )
+    out = import_config(tmp_path, probe, yaml_cfg)
+    assert out.returncode == 0, out.stderr[-500:]
+    assert out.stdout.splitlines() == [
+        "['SkipWithKeywordsFilter', 'FooterFilter'] '{message_text}\\n\\n🤝 [OTC](https://t.me/otc)'",
+        "['SkipWithKeywordsFilter', 'FooterFilter'] '{message_text}\\n\\nown'",
+        "['SkipWithKeywordsFilter'] None",
+        "['SkipWithKeywordsFilter'] None",
+    ]
+
+
+@pytest.mark.parametrize("line, error", [
+    ("    footer: 5", "footer must be text, got 5"),
+    ("    footer: '{x}'", "footer: { and } aren't allowed in it, got '{x}'"),
+    ("    mode: forward\n    footer: x", "mode 'forward' can't carry filters that mutate content"),
+])
+def test_a_bad_footer_is_refused(tmp_path, line, error):
+    out = import_config(tmp_path, "import telemirror.config", ONE_DIRECTION + line + "\n")
+    assert out.returncode != 0
+    assert error in out.stderr
+
+
 def test_broadcast_targets_take_chat_and_topic(tmp_path):
     out = import_config(tmp_path, (
         "from telemirror.config import CHAT_MAPPING as m\n"
@@ -332,10 +373,10 @@ def test_every_known_key_loads(tmp_path):
     text = (
         "mode: copy\ndisable_delete: false\ndisable_edit: false\n"
         "fallback_link_url: https://t.me/x\ndedup_hours: 0\nfilters: []\n"
-        "broadcast_channel: -1009\nbroadcast_targets: [-1002]\n"
+        "broadcast_channel: -1009\nbroadcast_targets: [-1002]\nfooter: x\n"
         "directions:\n  - from: [-1001]\n    to: [-1002]\n    mode: copy\n"
         "    disable_delete: false\n    disable_edit: false\n    send_delay: 0\n"
-        "    fallback_link_url: https://t.me/x\n    dedup_hours: 0\n    filters: []\n"
+        "    fallback_link_url: https://t.me/x\n    dedup_hours: 0\n    filters: []\n    footer: ''\n"
         "    past_mode: {last_n: 5, send_delay: 1, drip: {posts: 1, minutes: 1}}\n"
     )
     out = import_config(tmp_path, "import telemirror.config", text)

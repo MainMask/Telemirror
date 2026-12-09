@@ -110,6 +110,8 @@ The channels can also be set in the YAML, which wins over `.env`.
 
 `dedup_hours: N` (YAML, project-wide or per direction; ⚙️ Настройки проекта → 🧬 Без дублей) — a post isn't copied to a channel that got the same text and photos/videos (without media — the same text of 20+ characters) from another source within N hours. A re-uploaded photo is a different file and isn't caught. History replay honours it too.
 
+`footer: "🤝 [OTC](https://t.me/otc) | ⭐️ [Звёзды](https://t.me/stars)"` (YAML, project-wide or per direction; ⚙️ Настройки проекта → 📎 Подвал, a direction's card → 📎 Подвал) — added after each copied post's text (not to stickers, round videos, polls or dice), in Telegram markdown (`[text](url)`, `**bold**`, `__italic__`); in the panel links and bold made in Telegram are turned into it. A direction's own `footer:` replaces the project's, `footer: ''` (`0` in the panel) — none. It's kept on top of the direction's `filters:`, own or shared; `{` and `}` aren't allowed in it. A `mode: forward` direction doesn't take the project's; its own is refused. A text post it takes over 4096 characters is sent in parts, the footer ending the last; an edit then reaches only the first part.
+
 #### In-memory database
 
 `USE_MEMORY_DB=true` keeps at most 100 messages for the whole process. Older ones are evicted, which breaks dedup, edits, deletes, broadcast resync and re-copying failed posts (they may land twice after a restart). Use PostgreSQL for 24/7.
@@ -120,6 +122,15 @@ A project's mirror keeps in `projects/<key>/`:
 
 - `failed.json` — posts it couldn't copy to some channel, with the reason (last 300, up to 14 days). Admins get at most one summary a minute with **♻️ Повторить все**; the project's **❗ Не скопировано** screen copies one or all again, or clears the list. A retry fetches the post from the source again and sends it only where it's missing.
 - `stats.json` — daily counters per direction (copied, filtered, repeats, failed), 35 days. `python -m telemirror.report` (Mondays 10:00, or ⚙️ Настройки → 📈 Сводка за неделю) sends each project's week: totals, silent directions, the most failing ones, those where filters drop ≥90%.
+
+### Rich posts
+
+A rich post (blocks: headings, paragraphs, photos, tables) is copied as one only by an account with Telegram Premium: Telegram refuses it to others. Without Premium it's sent as a regular post: its photos in an album (a GIF, a sticker, a round video or a voice note apart), then its text (headings in bold, a table's rows as `cell | cell`, custom emoji as plain emoji) in messages of up to 4096 characters. The mirror tries the rich copy first: once refused (Premium ran out, or there's none), it sends regular posts straight till a restart — restart it after buying Premium.
+
+- Link buttons in its text («pills»: an emoji and a word) or in a row of buttons are copied as they are with Premium, and as words with links (`🤝 OTC | 🔧 VPN`) without; their links are rewritten and filtered as the post's other links. Other buttons (a bot's) become their text (in a row — are left out with Premium).
+- The filters see its text, links and photos as a regular post's (stop-words, link blacklists, the watermark, the re-upload of protected media). Filters that change the text apply to a rich copy too, in its blocks: `KeywordReplaceFilter` in each text (not to a word a style cuts in two), `UrlMessageFilter` to its links, mentions and link buttons, `ForwardFormatFilter` and `footer:` as paragraphs before and after it, `StripFooterFilter` cutting its last paragraphs (one holding more than the tail stays whole).
+- Its t.me links are rewritten, the history replay's second pass included.
+- An edit at the source reaches a rich copy as a whole (its photos, as filtered at the send, kept while the post's are the same), and the texts of one sent as a regular post (its photos stay as they were; when the edit changes how many messages its text takes, that copy isn't edited).
 
 ## History replay (`telemirror.past`)
 

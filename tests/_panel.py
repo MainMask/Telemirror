@@ -105,12 +105,12 @@ def _user(uid: int) -> User:
 _upd = count(1)
 
 
-def message_update(text: str, uid: int = ADMIN_ID) -> Update:
+def message_update(text: str, uid: int = ADMIN_ID, entities=None) -> Update:
     return Update(
         update_id=next(_upd),
         message=Message(
             message_id=next(_upd) + 10_000, date=datetime.now(),
-            chat=Chat(id=uid, type="private"), from_user=_user(uid), text=text,
+            chat=Chat(id=uid, type="private"), from_user=_user(uid), text=text, entities=entities,
         ),
     )
 
