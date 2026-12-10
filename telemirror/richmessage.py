@@ -455,10 +455,17 @@ def cut_blocks(rich: types.RichMessage, cut: int) -> None:
     del rich.blocks[end:]
 
 
-def text_parts(text: str, entities) -> List[Tuple[str, List[types.TypeMessageEntity]]]:
+def text_parts(
+    text: str, entities, *, split_styles: bool = False
+) -> List[Tuple[str, List[types.TypeMessageEntity]]]:
     """``text`` in messages Telegram takes: one if it fits TEXT_LIMIT (as
-    is), else parts of up to TEXT_LIMIT / MAX_ENTITIES each, at line breaks."""
-    if len(utils.add_surrogate(text or "")) <= TEXT_LIMIT:
+    is), else parts of up to TEXT_LIMIT / MAX_ENTITIES each, at line breaks.
+    `split_styles`: past MAX_ENTITIES too (Telegram drops the rest) — a rich
+    post's text (`flat_parts`); a regular one's is sent whole, as its edits
+    take it (its first part)."""
+    if len(utils.add_surrogate(text or "")) <= TEXT_LIMIT and (
+        not split_styles or len(entities or []) <= MAX_ENTITIES
+    ):
         return [(text, entities)]
     # split_text takes them in order (its 100th is the 100th by offset): a header's, an outer style's come after
     entities = sorted(entities or [], key=lambda e: e.offset)
@@ -475,7 +482,7 @@ def flat_parts(message: EventMessage) -> Tuple[List[Tuple[str, List[types.TypeMe
     `flatten`, a footer added…; empty — none)."""
     rich = message.rich_message
     text, entities = message.message, list(message.entities or [])
-    chunks = text_parts(text, entities) if text else []
+    chunks = text_parts(text, entities, split_styles=True) if text else []
     albums = []
     for kind in ("visual", "audio", "file"):  # an album holds one kind (photos and videos are one)
         files = [f for f in [*rich.photos, *rich.documents] if _album_kind(f) == kind]

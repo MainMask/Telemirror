@@ -3,6 +3,7 @@ one with Telegram Premium, as a regular post without (RICH_MESSAGE_UNSUPPORTED);
 seen by the skip filters and the dedup; their links rewritten, at the first
 send and by the history's link pass. Samples: three real posts (tests/fixtures/rich)."""
 
+import asyncio
 import dataclasses
 import logging
 from pathlib import Path
@@ -930,3 +931,243 @@ def test_without_premium_the_rich_post_is_tried_once(monkeypatch):
 
     assert len(tried) == 1
     assert len(sent.calls) == 2 * 2 * 3  # 2 posts × 2 targets × 3 parts
+
+
+def test_text_parts_keep_to_the_entities_limit_in_a_short_rich_text():
+    """Telegram drops a message's entities past its 100th: a footer's links last.
+    A regular post's short text is sent whole (its edits take it whole)."""
+    text = "\n".join("b" * 10 for _ in range(120))
+    entities = [types.MessageEntityBold(i * 11, 10) for i in range(120)]
+
+    parts = text_parts(text, entities, split_styles=True)
+
+    assert len(parts) == 2 and all(len(e) <= 100 for _, e in parts)
+    assert sum(len(e) for _, e in parts) == 120
+    assert text_parts(text, entities) == [(text, entities)]
+
+
+class _Deleting(_Client):
+    def __init__(self, fails: bool = False):
+        super().__init__()
+        self.deleted: list = []
+        self.fails = fails
+
+    async def delete_messages(self, chat, ids):
+        if self.fails:
+            raise ConnectionError("Cannot send requests while disconnected")
+        self.deleted.append((chat, ids))
+
+
+def _second_album_fails(monkeypatch, error, client, db=None):
+    """A rich post of 12 photos sent without Premium, its second album failing
+    with `error` once: (the albums tried, the db, the post, the sends, the
+    error it raised)."""
+    sent = _Sent(premium=False)
+    albums, fails = [], [error]
+
+    async def send(client, entity, message, file=None, **kw):
+        if isinstance(file, list):
+            albums.append(file)
+            if len(albums) == 2 and fails:
+                raise fails.pop()
+        return await sent(client, entity, message, file=file, **kw)
+
+    monkeypatch.setattr(mirroring, "send_message", send)
+    db = db or run(InMemoryDatabase())
+    post = types.Message(id=9, peer_id=utils.get_peer(SOURCE), message="",
+                         rich_message=_rich(_para(types.TextPlain("текст")),
+                                            photos=[_photo(i) for i in range(12)]))
+    raised = None
+    try:
+        run(_processor(db, client).new_message(SOURCE, post, "link"))
+    except asyncio.CancelledError as e:
+        raised = e
+    return albums, db, post, sent, raised
+
+
+def test_without_premium_photos_sent_in_part_are_deleted_and_the_target_fails(monkeypatch):
+    """An album not sent: the one sent goes, nothing tracked — a retry sends the post whole."""
+    client = _Deleting()
+    albums, db, post, sent, _ = _second_album_fails(
+        monkeypatch, errors.BadRequestError(None, "MEDIA_EMPTY"), client)
+
+    assert [len(a) for a in albums] == [10, 2]
+    assert client.deleted == [(TARGET, list(range(101, 111)))]
+    assert run(db.get_messages(post.id, SOURCE)) == []
+    assert len(sent.calls) == 1  # the first album, its caption the text: deleted; no text apart
+
+    albums.clear()
+    run(_processor(db, client).new_message(SOURCE, post, "link"))  # a retry: not taken for sent
+    assert [len(a) for a in albums] == [10, 2]
+    assert len(run(db.get_messages(post.id, SOURCE))) == 12
+
+
+def test_without_premium_a_flood_on_the_second_album_is_waited_out(monkeypatch):
+    """Waited out in place (a retry would hit it again at the same album): the post whole."""
+    waits: list = []
+
+    async def sleep(seconds):
+        waits.append(seconds)
+
+    monkeypatch.setattr(mirroring.asyncio, "sleep", sleep)
+    client = _Deleting()
+    _, db, post, _, _ = _second_album_fails(monkeypatch, errors.FloodWaitError(None, capture=5), client)
+
+    assert waits == [5] and client.deleted == []
+    assert len(run(db.get_messages(post.id, SOURCE))) == 12
+
+
+def test_without_premium_a_flood_longer_than_the_waits_left_is_raised_at_once(monkeypatch):
+    """Not waited for in vain: the album sent goes, the flood propagates (a retry after it)."""
+    waits: list = []
+
+    async def sleep(seconds):
+        waits.append(seconds)
+
+    monkeypatch.setattr(mirroring.asyncio, "sleep", sleep)
+    client = _Deleting()
+    with pytest.raises(errors.FloodWaitError):
+        _second_album_fails(monkeypatch, errors.FloodWaitError(None, capture=3600), client)
+
+    assert waits == []
+    assert client.deleted == [(TARGET, list(range(101, 111)))]
+
+
+def test_without_premium_a_flood_past_the_last_attempt_is_raised(monkeypatch):
+    """A flood on every attempt (one of 0 s too): raised after the last, the
+    album not skipped — the album sent goes."""
+    sent = _Sent(premium=False)
+    albums: list = []
+
+    async def send(client, entity, message, file=None, **kw):
+        if isinstance(file, list):
+            albums.append(file)
+            if len(albums) > 1:
+                raise errors.FloodWaitError(None, capture=0)
+        return await sent(client, entity, message, file=file, **kw)
+
+    async def sleep(seconds):
+        pass
+
+    monkeypatch.setattr(mirroring, "send_message", send)
+    monkeypatch.setattr(mirroring.asyncio, "sleep", sleep)
+    db, client = run(InMemoryDatabase()), _Deleting()
+    post = types.Message(id=9, peer_id=utils.get_peer(SOURCE), message="",
+                         rich_message=_rich(_para(types.TextPlain("текст")),
+                                            photos=[_photo(i) for i in range(12)]))
+
+    with pytest.raises(errors.FloodWaitError):
+        run(_processor(db, client).new_message(SOURCE, post, "link"))
+
+    assert len(albums) == 1 + mirroring._TAIL_SEND_FLOOD_RETRY_LIMIT + 1
+    assert client.deleted == [(TARGET, list(range(101, 111)))]
+    assert run(db.get_messages(post.id, SOURCE)) == []
+
+
+def test_without_premium_a_stop_on_the_second_album_deletes_the_first(monkeypatch):
+    """The album sent goes, nothing tracked."""
+    client = _Deleting()
+    _, db, post, _, raised = _second_album_fails(monkeypatch, asyncio.CancelledError(), client)
+
+    assert isinstance(raised, asyncio.CancelledError)
+    assert client.deleted == [(TARGET, list(range(101, 111)))]
+    assert run(db.get_messages(post.id, SOURCE)) == []
+
+
+def test_without_premium_an_album_not_deleted_is_tracked(monkeypatch):
+    """The mirror stops with the client off: the album sent stays — the post's
+    copy, so a retry doesn't send it again."""
+    _, db, post, _, _ = _second_album_fails(monkeypatch, asyncio.CancelledError(), _Deleting(fails=True))
+
+    assert len(run(db.get_messages(post.id, SOURCE))) == 10
+
+
+def test_without_premium_an_album_not_deleted_on_an_error_is_not_tracked(monkeypatch):
+    """Not deleted, the mirror not stopping: left untracked — a retry sends the
+    post whole, not taking its first album for all of it."""
+    _, db, post, _, _ = _second_album_fails(
+        monkeypatch, errors.BadRequestError(None, "MEDIA_EMPTY"), _Deleting(fails=True))
+
+    assert run(db.get_messages(post.id, SOURCE)) == []
+
+
+def test_without_premium_an_album_kept_on_a_stop_is_tracked_though_cancelled_again(monkeypatch):
+    """Telethon cancels the task again as it stops, while the album sent is being
+    tracked: the tracking still goes through."""
+    sent = _Sent(premium=False)
+    albums: list = []
+
+    async def send(client, entity, message, file=None, **kw):
+        if isinstance(file, list):
+            albums.append(file)
+            if len(albums) == 2:
+                raise asyncio.CancelledError
+        return await sent(client, entity, message, file=file, **kw)
+
+    monkeypatch.setattr(mirroring, "send_message", send)
+    db = run(InMemoryDatabase())
+    insert = db.insert_batch
+    post = types.Message(id=9, peer_id=utils.get_peer(SOURCE), message="",
+                         rich_message=_rich(_para(types.TextPlain("текст")),
+                                            photos=[_photo(i) for i in range(12)]))
+
+    async def scenario():
+        started, gate = asyncio.Event(), asyncio.Event()
+
+        async def insert_batch(rows):
+            started.set()
+            await gate.wait()
+            await insert(rows)
+
+        monkeypatch.setattr(db, "insert_batch", insert_batch)
+        task = asyncio.create_task(_processor(db, _Deleting(fails=True)).new_message(SOURCE, post, "link"))
+        await started.wait()
+        task.cancel()
+        await asyncio.sleep(0)
+        gate.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        for _ in range(3):
+            await asyncio.sleep(0)
+
+    run(scenario())
+    assert len(run(db.get_messages(post.id, SOURCE))) == 10
+
+
+def test_without_premium_an_album_not_tracked_keeps_the_stop(monkeypatch):
+    """Neither deleted nor tracked (the database closing too): the stop still
+    propagates, not the database's error."""
+    db = run(InMemoryDatabase())
+
+    async def insert_batch(rows):
+        raise RuntimeError("pool closed")
+
+    monkeypatch.setattr(db, "insert_batch", insert_batch)
+    *_, raised = _second_album_fails(monkeypatch, asyncio.CancelledError(), _Deleting(fails=True), db)
+
+    assert isinstance(raised, asyncio.CancelledError)
+
+
+def test_without_premium_a_none_in_an_album_sent_is_left_out(monkeypatch):
+    """Telethon may give None for a message of an album sent: the rest still deleted."""
+    sent = _Sent(premium=False)
+    albums: list = []
+
+    async def send(client, entity, message, file=None, **kw):
+        if isinstance(file, list):
+            albums.append(file)
+            if len(albums) == 2:
+                raise errors.BadRequestError(None, "MEDIA_EMPTY")
+            return [None, *(await sent(client, entity, message, file=file, **kw))[1:]]
+        return await sent(client, entity, message, file=file, **kw)
+
+    monkeypatch.setattr(mirroring, "send_message", send)
+    db, client = run(InMemoryDatabase()), _Deleting()
+    post = types.Message(id=9, peer_id=utils.get_peer(SOURCE), message="",
+                         rich_message=_rich(_para(types.TextPlain("текст")),
+                                            photos=[_photo(i) for i in range(12)]))
+
+    run(_processor(db, client).new_message(SOURCE, post, "link"))
+
+    assert client.deleted == [(TARGET, list(range(102, 111)))]
+    assert run(db.get_messages(post.id, SOURCE)) == []

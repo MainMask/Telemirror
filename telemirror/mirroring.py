@@ -73,7 +73,9 @@ LINK_UNRESOLVED: Dict[Tuple[int, Optional[int]], MirrorMessage] = {}
 # times only because the media itself is tracked in the DB *before* this loop runs
 # (see `track_media` in new_message/new_album): a crash mid-retry can no longer
 # cause the media to be resent, so waiting out a long FloodWait here just risks
-# losing time, not correctness.
+# losing time, not correctness. A rich post's albums past the first
+# (`_send_rich_to`) wait the same way, though not yet tracked: a stop deletes or
+# tracks them, but a kill mid-wait (SIGKILL, OOM) leaves them to be sent again.
 _TAIL_SEND_FLOOD_RETRY_LIMIT = 20
 # flood_sleep_threshold=300 is fixed project-wide, so any FloodWaitError caught
 # here already represents a wait >300s — and Telegram can return waits of
@@ -1026,14 +1028,13 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
         reply_to_topic_id: Optional[int],
         what: str,
         context_suffix: str,
-        file: Optional[list] = None,
         link_preview: bool = True,
     ) -> Any:
         """Send one caption-tail text (the part split off a too-long caption)
         with a bounded FloodWait retry, shared by `_send_with_caption_split`'s
         single text and `_send_album_with_caption_split`'s per-caption texts,
-        and a rich post's next part sent as a regular post (`file`: its
-        album; `_send_rich_to`). Returns what was sent (None — lost).
+        and a rich post's next text sent as a regular post (`_send_rich_to`).
+        Returns what was sent (None — lost).
         Waiting out FloodWait in place here (rather than propagating, like every
         other send in this file) is safe only because the media/album it
         replies to is already tracked in the DB by the time this runs. Any
@@ -1043,9 +1044,9 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
         attempt = 0
         while True:
             try:
-                # NB: this follow-up text message is intentionally not written
-                # to the DB — only the media/album is tracked, so a later
-                # edit/delete of the source won't touch it.
+                # NB: a caption's tail isn't written to the DB here — only the
+                # media/album is tracked, so a later edit/delete of the source
+                # won't touch it (a rich post's texts are: `_send_rich_to`).
                 return await send_message(
                     self._client,
                     entity=outgoing_chat,
@@ -1055,7 +1056,6 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
                     formatting_entities=entities or [],
                     reply_to=reply_to_id,
                     reply_to_topic_id=reply_to_topic_id,
-                    file=file,
                     link_preview=link_preview,
                 )
             except FLOOD_ERRORS as e:
@@ -1561,10 +1561,27 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
         """`_send_message_to` for a rich post (``telemirror.richmessage``): sent
         as one when the account may (Telegram Premium), else as a regular post —
         its photos in albums, then its text in messages (the album's caption
-        when it fits). Every message sent is tracked as the post's: the first
-        part's by `record` before the rest is sent (as `_send_with_caption_split`
-        does), the rest's after."""
-        rest: list = []  # (text, entities, files) of a regular post's next parts
+        when it fits). Every message sent is tracked as the post's: its photos
+        and files (all or none: else the target fails) by `record` before its
+        texts are sent (as `_send_with_caption_split` does), the texts after."""
+        rest: list = []  # (text, entities, None) of a regular post's next parts
+        # Only the first part is the reply (if the post is one): the rest are
+        # in the target's topic, as a new post.
+        rest_reply_to, rest_reply_to_topic_id = self._resolve_reply_target(config, {}, outgoing_chat)
+
+        def rows(sent: list) -> List[MirrorMessage]:
+            return [
+                MirrorMessage(
+                    original_id=filtered.id,
+                    original_channel=chat_id,
+                    mirror_id=m.id,
+                    mirror_channel=outgoing_chat,
+                    mirror_topic_id=config.to_topic_id,
+                    source_topic_id=config.from_topic_id,
+                    source_media_id=source_media,  # `media_key`: an edit keeps the copy's while it's the same
+                )
+                for m in sent if m is not None
+            ]
 
         async def send_first() -> list:
             if not self._rich_unsupported:
@@ -1589,29 +1606,57 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
             parts += [(text, entities, None) for text, entities in chunks]
             if not parts:
                 raise ValueError("the rich post has neither text nor media")
-            rest[:] = parts[1:]
-            text, entities, files = parts[0]
-            sent = await send_message(
-                self._client, entity=outgoing_chat, message=text, formatting_entities=entities,
-                file=files[0] if files and len(files) == 1 else files,
-                reply_to=reply_to, reply_to_topic_id=reply_to_topic_id,
-                link_preview=False,  # a rich post has none
-            )
-            return sent if isinstance(sent, list) else [sent]
-
-        def rows(sent: list) -> List[MirrorMessage]:
-            return [
-                MirrorMessage(
-                    original_id=filtered.id,
-                    original_channel=chat_id,
-                    mirror_id=m.id,
-                    mirror_channel=outgoing_chat,
-                    mirror_topic_id=config.to_topic_id,
-                    source_topic_id=config.from_topic_id,
-                    source_media_id=source_media,  # `media_key`: an edit keeps the copy's while it's the same
-                )
-                for m in sent if m is not None
-            ]
+            # Its photos and files all or none: one part not sent (the mirror
+            # stopping too), those sent go (the target fails, a retry sends the
+            # post anew). A FloodWait past the first waited out in place, as a
+            # caption's tail's (`_send_tail_text`): a retry would hit it again
+            # at the same album. Its texts after them, as such a tail.
+            first = max(1, sum(1 for _, _, files in parts if files))
+            rest[:] = parts[first:]
+            sent: list = []
+            try:
+                for i, (text, entities, files) in enumerate(parts[:first]):
+                    for attempt in range(_TAIL_SEND_FLOOD_RETRY_LIMIT + 1):
+                        try:
+                            part = await send_message(
+                                self._client, entity=outgoing_chat, message=text, formatting_entities=entities,
+                                file=files[0] if files and len(files) == 1 else files,
+                                reply_to=reply_to if i == 0 else rest_reply_to,
+                                reply_to_topic_id=reply_to_topic_id if i == 0 else rest_reply_to_topic_id,
+                                link_preview=False,  # a rich post has none
+                            )
+                            break
+                        except FLOOD_ERRORS as e:
+                            # one longer than the waits left: not waited for in vain
+                            left = (_TAIL_SEND_FLOOD_RETRY_LIMIT - attempt) * _TAIL_SEND_MAX_SINGLE_WAIT_SEC
+                            if i == 0 or attempt == _TAIL_SEND_FLOOD_RETRY_LIMIT or e.seconds > left:
+                                raise
+                            await asyncio.sleep(min(e.seconds, _TAIL_SEND_MAX_SINGLE_WAIT_SEC))
+                    sent += [m for m in (part if isinstance(part, list) else [part]) if m is not None]
+            except BaseException as error:
+                if sent:
+                    try:
+                        await self._client.delete_messages(outgoing_chat, [m.id for m in sent])
+                    except Exception as e:
+                        # The mirror stops (its client off: Telethon cancels the send) —
+                        # tracked as the post's copy, so a retry doesn't send them again.
+                        # Else left untracked: a retry sends the post whole, not its rest.
+                        stopping = isinstance(error, asyncio.CancelledError)
+                        self._logger.error(
+                            f"{len(sent)} message(s) of {link} left in chat#{outgoing_chat} unfinished: "
+                            f"not deleted{', kept as its copy' if stopping else ''}. {type(e).__name__}: {e}"
+                        )
+                        if stopping:
+                            try:
+                                # shielded: Telethon cancels the task again as it stops
+                                await asyncio.shield(self._database.insert_batch(rows(sent)))
+                            except Exception as e:  # noqa: BLE001 - the error raised below is the one to tell
+                                self._logger.error(
+                                    f"{len(sent)} message(s) of {link} left in chat#{outgoing_chat} untracked. "
+                                    f"{type(e).__name__}: {e}"
+                                )
+                raise
+            return sent
 
         # A stale file_reference of its photos isn't refreshed: the refetch
         # finds no `media` and fails the target (a retry fetches it anew).
@@ -1628,19 +1673,14 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
             return
         await record(rows(first))
         sent_rest: list = []
-        # Only the first part is the reply (if the post is one): the rest are
-        # in the target's topic, as a new post.
-        rest_reply_to, rest_reply_to_topic_id = self._resolve_reply_target(config, {}, outgoing_chat)
-        for text, entities, files in rest:
+        for text, entities, _ in rest:
             part = await self._send_tail_text(
                 outgoing_chat=outgoing_chat, text=text, entities=entities,
                 reply_to_id=rest_reply_to, reply_to_topic_id=rest_reply_to_topic_id,
-                what="rich post", context_suffix="",
-                file=files[0] if files and len(files) == 1 else files,
-                link_preview=False,
+                what="rich post", context_suffix="", link_preview=False,
             )
             if part is not None:
-                sent_rest.extend(part if isinstance(part, list) else [part])
+                sent_rest.append(part)
         if sent_rest:
             try:
                 await self._database.insert_batch(rows(sent_rest))
