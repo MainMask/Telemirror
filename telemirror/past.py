@@ -15,9 +15,9 @@ from contextlib import nullcontext
 from datetime import datetime
 from functools import partial
 from time import monotonic
-from typing import Awaitable, Callable, Dict, List, Optional, Tuple, Union
+from typing import Awaitable, Callable, Dict, List, Optional, Set, Tuple, Union
 
-from telethon import TelegramClient, errors, events, functions
+from telethon import TelegramClient, errors, events, functions, utils
 from telethon.tl import types
 
 from telemirror.account import open_account
@@ -25,7 +25,9 @@ from telemirror.config import CHAT_MAPPING, DB_URL, LOG_LEVEL, TELEMIRROR_PROJEC
 from telemirror.directions import DirectionConfig
 from telemirror.messagefilters import FilterAction, MediaDownloadError
 from telemirror.messagefilters._media import DISK_MIN_FREE, DiskSpaceError, VideoCutError
-from telemirror.mirroring import LINK_UNRESOLVED, EventProcessor, SendLater, caption_too_long
+from telemirror.mirroring import (
+    LINK_UNRESOLVED, EventProcessor, PostNotCopiedYet, SendLater, caption_too_long, discussion_post_id,
+)
 from telemirror.misc.links import private_message_link
 from telemirror.notify import BotNotifier
 from telemirror.richmessage import replace_urls, text_edits, text_parts, to_input, urls_of
@@ -42,6 +44,8 @@ from telemirror.misc.telegram_client import (
 from telemirror.storage import Database, MirrorMessage, open_database
 
 _LOG_EVERY = 25  # log progress every N messages/albums
+# A long caption's texts come right after its media (an album: 10 messages): `_caption_tail`.
+_TAIL_SPAN = 20
 # On a dropped connection: bounded (the live mirror retries forever, a replay gives up)
 _CONN_RETRIES = 20
 _RETRY_DELAY = 3  # seconds between reconnect attempts
@@ -274,7 +278,10 @@ async def _replay_direction(
     find_start = pm.last_n is not None and checkpoint is None
     # last_n *with* a checkpoint: resume with a raw-message budget instead of
     # a hard iter_messages(limit=...) cutoff — see the consumption loop below.
-    bounded_resume = pm.last_n is not None and checkpoint is not None
+    # Comments go on up to the newest: their posts' roots are kept as mirrors
+    # too, so the copied ones can't be counted.
+    bounded_resume = pm.last_n is not None and checkpoint is not None \
+        and all(c.comments_of is None for c in cfgs)
     iter_kwargs: dict = {"reverse": True}
     if find_start:
         assert pm.last_n is not None  # implied by find_start
@@ -703,6 +710,7 @@ async def _edit_links_pass(
     that one wouldn't change). ``beside_live``: a drip's, the live mirror
     running too. ``chat_mapping``: as `_replay_direction`'s."""
     complete = True
+    mapping = CHAT_MAPPING if chat_mapping is None else chat_mapping
     for (source_id, target_id), cfgs in pairs.items():
         # Work here is pair-wide (binding_id is keyed by channel pair); the
         # pair's first copy-mode topic drives send_delay. Each mirror's own
@@ -720,7 +728,11 @@ async def _edit_links_pass(
             continue
 
         processor = EventProcessor(
-            chat_mapping={**(CHAT_MAPPING if chat_mapping is None else chat_mapping), source_id: {target_id: [cfg]}},
+            chat_mapping={
+                **mapping,
+                # its other targets too: a link can lead to the copy there
+                source_id: {**mapping.get(source_id, {}), target_id: copy_cfgs},
+            },
             database=database,
             client=client,
             logger=logger,
@@ -734,6 +746,7 @@ async def _edit_links_pass(
         mirror_map: Dict[int, List[MirrorMessage]] = {}
         for m in mirrors:
             mirror_map.setdefault(m.original_id, []).append(m)
+        tracked = {m.mirror_id for m in mirrors}
         _ids = list(mirror_map.keys())
         _BATCH = 100
         # One URL's lookup for the whole pair: its mirrors don't change while
@@ -757,6 +770,11 @@ async def _edit_links_pass(
             # (mirror, text, entities, the source's edit_date) the mirror should now carry.
             planned: List[Tuple[MirrorMessage, str, list, Optional[datetime]]] = []
             for src_msg in src_batch:
+                if src_msg is not None and any(
+                    c.comments_of is not None and discussion_post_id(src_msg, c.comments_of) is not None
+                    for c in copy_cfgs
+                ):
+                    continue  # the channel's post: its copy's fixed edits it here too
                 if src_msg is not None and src_msg.rich_message is not None:
                     fixed, done = await _fix_rich_links(
                         client, processor, logger, prefix, source_id, target_id, src_msg,
@@ -806,6 +824,10 @@ async def _edit_links_pass(
                         msg_copy, source_id, target_id, mirror_cfg.fallback_link_url,
                         link_cache=link_cache, to_topic_id=mirror.mirror_topic_id,
                     )
+                    if _unresolved(link_cache):
+                        # Telegram didn't say for now: the copy's link stays as it is.
+                        complete = False
+                        continue
 
                     text_changed = msg_copy.message != text_before
                     url_changed = any(
@@ -863,12 +885,11 @@ async def _edit_links_pass(
                 continue
             current = {m.id: m for m in current_batch if m}
 
+            changes: List[Tuple[MirrorMessage, types.Message, str, list, Optional[datetime]]] = []
             for mirror, text, entities, edit_date in planned:
                 cur = current.get(mirror.mirror_id)
                 if cur is None:
                     continue  # mirror deleted
-                if (cur.message or "") == text and list(cur.entities or []) == entities:
-                    continue
                 if (
                     cur.media is not None
                     and not isinstance(cur.media, types.MessageMediaWebPage)
@@ -876,8 +897,23 @@ async def _edit_links_pass(
                     and caption_too_long(text)
                 ):
                     # Sent via the caption-split fallback (empty caption + an
-                    # untracked text reply): the caption can't hold this text.
+                    # untracked text reply): the caption can't hold this text,
+                    # the reply's is fixed.
                     # A long caption sent whole (Premium account) is edited.
+                    parts = text_parts(text, entities)
+                    try:
+                        tail = await _caption_tail(client, target_id, mirror.mirror_id, len(parts), tracked)
+                    except Exception as e:
+                        logger.warning(f"{prefix}: failed to fetch the text of {mirror.mirror_id}: {e}")
+                        complete = False
+                        continue
+                    changes += [(mirror, c, t, list(e or []), edit_date)
+                                for c, (t, e) in zip(tail, parts, strict=False)]
+                else:
+                    changes.append((mirror, cur, text, entities, edit_date))
+
+            for mirror, cur, text, entities, edit_date in changes:
+                if (cur.message or "") == text and list(cur.entities or []) == entities:
                     continue
 
                 # Only beside the live mirror can a post be edited meanwhile
@@ -892,7 +928,7 @@ async def _edit_links_pass(
                         partial(
                             client.edit_message,
                             entity=target_id,
-                            message=mirror.mirror_id,
+                            message=cur.id,
                             text=text,
                             formatting_entities=entities,
                             # Keep the mirror's own preview state: Telethon's
@@ -901,12 +937,12 @@ async def _edit_links_pass(
                         ),
                     )
                     edited += 1
-                    logger.info(f"{prefix}: fixed link in {mirror.original_id}→{mirror.mirror_id}")
+                    logger.info(f"{prefix}: fixed link in {mirror.original_id}→{cur.id}")
                     if cfg.past_mode.send_delay:
                         await asyncio.sleep(cfg.past_mode.send_delay)
                 except Exception as e:
                     logger.warning(
-                        f"{prefix}: error editing {mirror.mirror_id}: "
+                        f"{prefix}: error editing {cur.id}: "
                         f"{type(e).__name__}: {e}"
                     )
                     if _is_transient(e) or isinstance(e, FLOOD_ERRORS):
@@ -915,6 +951,23 @@ async def _edit_links_pass(
         if edited:
             logger.info(f"{prefix}: fixed {edited} message(s)")
     return complete
+
+
+async def _caption_tail(
+    client: TelegramClient, target_id: int, media_id: int, count: int, tracked: Set[int],
+) -> List[types.Message]:
+    """The `count` texts sent in reply to the media `media_id` right after it,
+    its caption being too long (``EventProcessor._send_with_caption_split``);
+    none when not all are found. Not in the DB — unlike a post's own answer to
+    it (`tracked`: the pair's copies)."""
+    near = await client.get_messages(target_id, ids=list(range(media_id + 1, media_id + 1 + _TAIL_SPAN)))
+    tail = [m for m in near if m and m.id not in tracked and m.message and m.reply_to_msg_id == media_id]
+    return tail[:count] if len(tail) >= count else []
+
+
+def _unresolved(link_cache: dict) -> bool:
+    """A link of the post whose lookup failed for now (see `_forget_unresolved`)."""
+    return any(v is LINK_UNRESOLVED for v in link_cache.values())
 
 
 def _forget_unresolved(pair_link_cache: Optional[dict]) -> None:
@@ -988,6 +1041,8 @@ async def _fix_rich_links(
         await processor._rewrite_links(
             rewritten, source_id, target_id, mirror_cfg.fallback_link_url, link_cache, mirror_topic_id,
         )
+        if _unresolved(link_cache):
+            return edited, False
         if urls_of(rewritten.rich_message.blocks) == urls_of(src_msg.rich_message.blocks):
             continue  # no link this pass rewrites: as `_edit_links_pass`
         try:
@@ -1376,9 +1431,29 @@ async def _run(logger: logging.Logger) -> None:
         await database.close()
 
 
+async def _open_discussions(client: TelegramClient, pairs: dict, chat_mapping: dict) -> None:
+    """``comments_of`` directions: Telegram gives a channel's discussion group
+    with the channel — the account needn't be its member to read it. Raises when
+    the source isn't that channel's group or the target isn't the group of its
+    copy: the comments would have no posts to go under."""
+    for (source_id, target_id), cfgs in pairs.items():
+        for channel_id in {c.comments_of for c in cfgs if c.comments_of is not None}:
+            async def linked(channel: int) -> Optional[int]:
+                full = await client(functions.channels.GetFullChannelRequest(channel))
+                group = full.full_chat.linked_chat_id
+                return group and utils.get_peer_id(types.PeerChannel(group))
+
+            if await linked(channel_id) != source_id:
+                raise ValueError(f"{source_id} isn't the discussion group of {channel_id} (comments_of)")
+            copies = list(chat_mapping.get(channel_id, {}))
+            if target_id not in [await linked(c) for c in copies]:
+                raise ValueError(f"{target_id} isn't the discussion group of {copies}, the copy of {channel_id}")
+
+
 async def _replay_all(client, database: Database, pairs: dict, logger: logging.Logger) -> None:
     cancel_on_sigterm()
     try:
+        await _open_discussions(client, pairs, CHAT_MAPPING)
         # Overall progress: the sum of source totals as the denominator (one
         # full pass per pair, so a source with N pairs is counted N times).
         source_total: Dict[int, int] = {}
@@ -1394,17 +1469,43 @@ async def _replay_all(client, database: Database, pairs: dict, logger: logging.L
         run_start = monotonic()
 
         for pair_no, ((source_id, target_id), cfgs) in enumerate(pairs.items(), start=1):
-            overall_done += await _replay_with_retry(
-                client, database, source_id, target_id, cfgs, logger,
-                total=source_total[source_id],
-            )
+            channels = {source_id} | {c.comments_of for c in cfgs}
+            waited_for = None
+            while True:
+                try:
+                    done = await _replay_with_retry(
+                        client, database, source_id, target_id, cfgs, logger,
+                        total=source_total[source_id],
+                    )
+                    break
+                except PostNotCopiedYet as e:
+                    if str(e) == waited_for:
+                        raise  # its channel's pass went through and didn't come to it
+                    waited_for = str(e)
+                    # A post that came out since the channel's pass: it goes on, then the comments.
+                    logger.info(f"{e} — its channel's new posts first")
+                    for (source, target), channel_cfgs in pairs.items():
+                        if source in channels - {source_id}:
+                            await _replay_with_retry(client, database, source, target, channel_cfgs, logger)
+            overall_done += done
+            # Its links now, not once all the pairs are done (days); a comments
+            # group's channel again: its links to the comments have copies now.
+            # Nothing new copied (a restart) — left to the second pass.
+            if done or waited_for:  # waited: copied some before it
+                await _edit_links_pass(client, database, {p: c for p, c in pairs.items() if p[0] in channels
+                                                          and p in list(pairs)[:pair_no]}, logger)
             _log_overall(
                 logger, pair_no, len(pairs), overall_done, overall_total, run_start
             )
 
-        # Second pass: fix cross-channel links that couldn't be resolved during mirroring
+        # Second pass: fix cross-channel links that couldn't be resolved during
+        # mirroring — to the channels copied later
         logger.info("Second pass: fixing cross-channel links...")
-        await _edit_links_pass(client, database, pairs, logger)
+        if not await _edit_links_pass(client, database, pairs, logger):
+            logger.warning(f"Some links weren't looked up or fixed — once more in {_TRANSIENT_RETRY_WAIT}s")
+            await asyncio.sleep(_TRANSIENT_RETRY_WAIT)
+            if not await _edit_links_pass(client, database, pairs, logger):
+                logger.error("Some links are still not fixed: Telegram didn't answer. Run the replay again later.")
 
     except asyncio.CancelledError:
         logger.warning(

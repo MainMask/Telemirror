@@ -89,9 +89,20 @@ def test_edit_keeps_the_rewritten_mirror_link(monkeypatch):
     assert client.edits == [(TARGET, [mirror_link])]
 
 
-def test_edit_uses_fallback_when_target_has_no_mirror_of_the_referenced_post():
+def test_edit_links_to_another_channels_mirror_of_the_referenced_post():
     db = run(InMemoryDatabase())
     run(db.insert_batch([MirrorMessage(5, REF, 500, OTHER)]))  # referenced post lives elsewhere
+    run(db.insert_batch([MirrorMessage(7, SOURCE, 900, TARGET)]))
+    client = _Client()
+    proc = _processor(db, client, {SOURCE: {TARGET: [_cfg()]}, REF: {OTHER: [_cfg()]}})
+
+    run(proc.edit_message(SOURCE, _msg(), "link"))
+
+    assert client.edits == [(TARGET, [private_message_link(OTHER, 500)])]
+
+
+def test_edit_uses_fallback_when_the_referenced_post_has_no_mirror():
+    db = run(InMemoryDatabase())
     run(db.insert_batch([MirrorMessage(7, SOURCE, 900, TARGET)]))
     client = _Client()
     proc = _processor(db, client, {SOURCE: {TARGET: [_cfg()]}, REF: {OTHER: [_cfg()]}})

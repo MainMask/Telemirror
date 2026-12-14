@@ -50,6 +50,9 @@ class DirectionConfig:
     # Don't send a post the target already got from another source post within
     # this many hours (telemirror.dedup); 0 — off.
     dedup_hours: float = 0
+    # The source is the discussion group (comments) of this source channel, the
+    # target — of that channel's target: see `EventProcessor._comment_root`.
+    comments_of: Optional[int] = None
 
     def __repr__(self) -> str:
         return (

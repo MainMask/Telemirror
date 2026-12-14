@@ -60,8 +60,8 @@ def pace_text(data) -> str:
 
 def drips(data) -> bool:
     """Every direction with a history copies it at a pace: the live mirror's."""
-    paces = configedit.replay_paces(data)
-    return bool(paces) and all(p is not None for p in paces)
+    histories = [d["past_mode"] for d in configedit.directions(data) if d.get("past_mode")]
+    return bool(histories) and all(pm.get("drip") is not None for pm in histories)
 
 
 def history_summary(data) -> str:

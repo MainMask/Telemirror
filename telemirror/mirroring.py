@@ -64,10 +64,20 @@ _TG_MSG_LINK_RE = re.compile(
     r"(?:c/(\d+)|([a-zA-Z][a-zA-Z0-9_]*))/(?:\d+/)?(\d+)(?:[?#][^\s]*)?$",
     re.IGNORECASE,
 )
+# How long a comment waits for its post to appear in our group (seconds, between looks).
+_COMMENT_ROOT_WAITS = (0, 2, 5)
+# A copy newer than this without a root: a replay waits for it, not skips the comment.
+_COMMENT_ROOT_LATE_SEC = 300
+# …and how often it looks whether the channel's missed posts are copied.
+_CATCH_UP_LOOK_SEC = 5
+# The discussion thread a link to a comment opens in (its root's id in the group).
+_THREAD_RE = re.compile(r"[?&]thread=(\d+)")
+# A channel post's link to its comment (the comment's id in the group).
+_COMMENT_RE = re.compile(r"[?&]comment=(\d+)")
 # `__resolve_tg_link_mirrors`' answer after a transient failure to resolve a
 # username: no mirror known (the fallback link) for now only — told apart by
 # identity from a post that has no mirror. Never mutated.
-LINK_UNRESOLVED: Dict[Tuple[int, Optional[int]], MirrorMessage] = {}
+LINK_UNRESOLVED: Dict[Tuple[int, Optional[int]], Optional[MirrorMessage]] = {}
 
 # Same order of magnitude as past_mode._FLOOD_RETRY_LIMIT. Safe to retry this many
 # times only because the media itself is tracked in the DB *before* this loop runs
@@ -141,6 +151,28 @@ def _keep_filter_uploads(
 _floods_retried: ContextVar[bool] = ContextVar("telemirror_floods_retried", default=False)
 
 
+def discussion_post_id(message: EventMessage, channel_id: int) -> Optional[int]:
+    """The id of `channel_id`'s post Telegram put into its discussion group as
+    this message (the root of the post's comments); None — a message of the
+    group's own."""
+    fwd = message.fwd_from
+    if fwd is None or fwd.saved_from_peer is None or utils.get_peer_id(fwd.saved_from_peer) != channel_id:
+        return None
+    return fwd.saved_from_msg_id
+
+
+def _answered_id(message: EventMessage, chat_id: int) -> Optional[int]:
+    """The id in `chat_id` of the message this one answers; None — none, or it
+    quotes a message of another chat (an id of that chat's)."""
+    peer = getattr(message.reply_to, "reply_to_peer_id", None)
+    return message.reply_to_msg_id if peer is None or utils.get_peer_id(peer) == chat_id else None
+
+
+class PostNotCopiedYet(Exception):
+    """A replay's comment (``comments_of``) of a post its channel's pass hasn't
+    come to: that one goes on first (``telemirror.past``)."""
+
+
 class SendLater(Exception):
     """Raised by an ``EventProcessor``'s ``before_send``: the post isn't to go
     now — its fan-out ends, nothing sent, and its caller tries it again later."""
@@ -188,7 +220,10 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
         # The longest dedup_hours of any direction (0 — no direction dedups):
         # fingerprints older than it are pruned, at most once an hour — only
         # those of this mirror's dedup directions (the database is shared).
+        # Not a comments' group's: comments repeat each other («+», «thanks»), and
+        # one that repeats its post would hold the post's turn while waiting for it.
         dedup = [(source, target, c.dedup_hours) for source, targets in chat_mapping.items()
+                 if not any(c.comments_of is not None for configs in targets.values() for c in configs)
                  for target, configs in targets.items() for c in configs if c.dedup_hours]
         self._dedup_max_hours = max((hours for _, _, hours in dedup), default=0)
         self._dedup_sources = sorted({source for source, _, _ in dedup})
@@ -206,6 +241,8 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
         # Public t.me/<username> → Telethon peer id, resolved once per process.
         # Only successful resolutions are stored; a miss may become resolvable later.
         self._username_id_cache: LRUCache[str, int] = LRUCache(capacity=256)
+        # (discussion group, message id) → `discussion_post_id` of that message.
+        self._discussion_posts: LRUCache[Tuple[int, int], Optional[int]] = LRUCache(capacity=1024)
         # (source_chat_id, source_message_id) -> futures resolved once a
         # new_message/new_album fan-out for that message finishes. A list, not
         # a single future: a redelivered/duplicate update for the same message
@@ -221,6 +258,12 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
         # The tasks running those fan-outs: see `cancel_fanouts`.
         self._fanout_tasks: Set[asyncio.Task] = set()
         self._stopping = False  # see `stop`
+        # Sources whose posts missed while the mirror was down are still to be
+        # copied (``Mirroring._catch_up``): their posts' comments wait.
+        self.catching_up: Set[int] = set()
+        # (group, root, our group) whose root was waited for and didn't come:
+        # the next comments under it look, but don't wait.
+        self._rootless: Set[Tuple[int, int, int]] = set()
 
     @asynccontextmanager
     async def _track_fanout(
@@ -333,10 +376,10 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
         async def wrapper(self: "EventProcessor", *args, **kw):
             try:
                 return await fn(self, *args, **kw)
-            except (*FLOOD_ERRORS, MediaDownloadError, SendLater):
+            except (*FLOOD_ERRORS, MediaDownloadError, SendLater, PostNotCopiedYet):
                 # >threshold FloodWait, or (past_mode only, via strict_media_mode)
                 # a media download that outlived its retries, or a drip's post
-                # not to go yet: reach past_mode, so the checkpoint isn't
+                # or a comment not to go yet: reach past_mode, so the checkpoint isn't
                 # advanced past the message.
                 raise
             except Exception as e:
@@ -484,22 +527,177 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
             mirrors_by_channel, outgoing_chat, to_topic_id
         )
         if mirror is None:
+            # Not in this topic: the copy in another one of the channel, else in
+            # another channel — the only one there, never one of several.
+            here = [mm for (channel, _), mm in mirrors_by_channel.items() if channel == outgoing_chat]
+            here = here or list(mirrors_by_channel.values())
+            mirror = here[0] if len(here) == 1 else None
+        if mirror is None:
             return fallback_link_url
-        return private_message_link(mirror.mirror_channel, mirror.mirror_id)
+        link = private_message_link(mirror.mirror_channel, mirror.mirror_id)
+        if thread := _THREAD_RE.search(url):
+            try:
+                root = await self._linked_comment_root(
+                    mirror.original_channel, int(thread.group(1)), mirror.mirror_channel
+                )
+            except Exception as e:
+                self._logger.warning(f"[Link rewrite]: no thread found for {url}: {type(e).__name__}: {e}")
+                if link_cache is not None:
+                    link_cache[url] = LINK_UNRESOLVED
+                return fallback_link_url
+            if root is not None:
+                link = f"{link}?thread={root}"
+        elif comment := _COMMENT_RE.search(url):
+            copy_id = await self._comment_copy(mirror.original_channel, int(comment.group(1)))
+            if copy_id is not None:
+                link = f"{link}?comment={copy_id}"
+        return link
+
+    async def _comment_copy(self: "EventProcessor", channel_id: int, comment_id: int) -> Optional[int]:
+        """Our copy of `comment_id`, a comment of `channel_id`'s (``comments_of``).
+        With several copies of the channel or of its group: None — which group
+        is which channel's isn't known here, and the id would be another comment's."""
+        if len(self._chat_mapping.get(channel_id, {})) > 1:
+            return None
+        for group_id, targets in self._chat_mapping.items():
+            groups = {t for t, configs in targets.items() if any(c.comments_of == channel_id for c in configs)}
+            if len(groups) == 1:
+                ids = [m.mirror_id for m in await self._database.get_messages(comment_id, group_id)
+                       if m.mirror_channel in groups]
+                return min(ids, default=None)
+        return None
+
+    async def _comment_root(
+        self: "EventProcessor", group_id: int, message_id: int, outgoing_chat: int, channel_id: int
+    ) -> Tuple[Optional[int], Optional[int]]:
+        """``comments_of``: for `message_id` of the discussion group `group_id` —
+        its copy in `outgoing_chat`, the root our comments go under (None — no
+        copy), and, with no copy, the id of `channel_id`'s post it is (None — it
+        isn't one).
+        Telegram puts the post's copy into its channel's group itself: found
+        once, then kept as the message's mirror."""
+        rows = [m for m in await self._database.get_messages(message_id, group_id)
+                if m.mirror_channel == outgoing_chat]
+        if rows:
+            return min(m.mirror_id for m in rows), None
+        key = (group_id, message_id)
+        if key not in self._discussion_posts:
+            message = await self._client.get_messages(group_id, ids=message_id)
+            self._discussion_posts[key] = message and discussion_post_id(message, channel_id)
+        post_id = self._discussion_posts[key]
+        if post_id is None:
+            return None, None
+        targets = self._chat_mapping.get(channel_id, {})
+        copies = [m for m in await self._database.get_messages(post_id, channel_id) if m.mirror_channel in targets]
+        for copy in sorted(copies, key=lambda m: m.mirror_id):
+            try:
+                found = await self._client(functions.messages.GetDiscussionMessageRequest(
+                    peer=copy.mirror_channel, msg_id=copy.mirror_id,
+                ))
+            except errors.MsgIdInvalidError:  # no comments: not a post of a channel with a group
+                continue
+            ids = [m.id for m in found.messages if utils.get_peer_id(m.peer_id) == outgoing_chat]
+            if ids:
+                root = min(ids)  # an album's first item
+                await self._database.insert_batch([MirrorMessage(message_id, group_id, root, outgoing_chat)])
+                return root, None
+        return None, post_id
+
+    async def _comment_reply_to(
+        self: "EventProcessor", group_id: int, comment: EventMessage, outgoing_chat: int, channel_id: int
+    ) -> Tuple[Optional[int], bool]:
+        """What our copy of `comment` answers when the message it answers has no
+        copy: the root of its post's comments. And whether the comment goes at
+        all: not when the post has no copy. One on its way is waited for; one a
+        replay hasn't come to — ``PostNotCopiedYet``."""
+        root_id = getattr(comment.reply_to, "reply_to_top_id", None) or _answered_id(comment, group_id)
+        if root_id is None:
+            return None, True
+        root, post_id = await self._comment_root(group_id, root_id, outgoing_chat, channel_id)
+        if root is not None or post_id is None:
+            return root, True
+        while channel_id in self.catching_up:
+            await asyncio.sleep(_CATCH_UP_LOOK_SEC)
+        key = (group_id, root_id, outgoing_chat)
+        for wait in _COMMENT_ROOT_WAITS[:1] if key in self._rootless else _COMMENT_ROOT_WAITS:
+            await self._await_fanouts(channel_id, [post_id])
+            if self._strict_media_errors and not await self._database.get_messages(post_id, channel_id):
+                break  # a replay: nothing is on its way
+            await asyncio.sleep(wait)  # Telegram puts our post into our group a moment later
+            root, _ = await self._comment_root(group_id, root_id, outgoing_chat, channel_id)
+            if root is not None:
+                return root, True
+        else:
+            if self._strict_media_errors and key not in self._rootless \
+                    and await self._just_copied(channel_id, post_id):
+                # a replay: tried again later, as any failed lookup
+                raise LookupError("our copy of the post isn't in our group yet")
+            self._rootless.add(key)
+        if self._strict_media_errors:  # a replay
+            for target, configs in self._chat_mapping.get(channel_id, {}).items():
+                past = next((c.past_mode for c in configs if c.past_mode is not None), None)
+                if past is None or past.last_n is not None:
+                    continue  # its pass won't go that far
+                if (await self._database.get_past_mode_checkpoint(channel_id, target) or 0) >= post_id:
+                    continue  # gone through: filtered out
+                post = await self._client.get_messages(channel_id, ids=post_id)
+                since = past.since_date
+                if since is not None and since.tzinfo is None:
+                    since = since.replace(tzinfo=timezone.utc)  # as Telethon reads it
+                if post and (since is None or post.date >= since):
+                    raise PostNotCopiedYet(f"{private_message_link(channel_id, post_id)} isn't copied yet")
+        return None, False
+
+    async def _just_copied(self: "EventProcessor", channel_id: int, post_id: int) -> bool:
+        """Is a copy of the post so new that Telegram may still put it into our group."""
+        for mirror in await self._database.get_messages(post_id, channel_id):
+            copy = await self._client.get_messages(mirror.mirror_channel, ids=mirror.mirror_id)
+            if copy and time.time() - copy.date.timestamp() < _COMMENT_ROOT_LATE_SEC:
+                return True
+        return False
+
+    async def _without_roots(
+        self: "EventProcessor", group_id: int, outgoing_chat: int, mirror_ids: List[int]
+    ) -> List[int]:
+        """`mirror_ids` to delete in `outgoing_chat` but our posts Telegram put
+        there (``comments_of``): the comments hang on them, and they go with
+        the post in our channel."""
+        channels = {target for c in self._chat_mapping[group_id][outgoing_chat] if c.comments_of is not None
+                    for target in self._chat_mapping.get(c.comments_of, {})}
+        if not channels:
+            return mirror_ids
+        copies = await self._client.get_messages(outgoing_chat, ids=mirror_ids)
+        roots = {m.id for m in copies if m and any(discussion_post_id(m, ch) is not None for ch in channels)}
+        return [i for i in mirror_ids if i not in roots]
+
+    async def _linked_comment_root(
+        self: "EventProcessor", group_id: int, message_id: int, outgoing_chat: int
+    ) -> Optional[int]:
+        """`_comment_root` of a link's: None too when `group_id` isn't a
+        ``comments_of`` source of `outgoing_chat`. Telegram's errors propagate:
+        for now only (``LINK_UNRESOLVED``), not «no copy»."""
+        for config in self._chat_mapping.get(group_id, {}).get(outgoing_chat, []):
+            if config.comments_of is not None:
+                return (await self._comment_root(
+                    group_id, message_id, outgoing_chat, config.comments_of
+                ))[0]
+        return None
 
     async def __resolve_tg_link_mirrors(
         self: "EventProcessor",
         url: str,
         source_chat_id: int,
         message: EventMessage,
-    ) -> Optional[Dict[Tuple[int, Optional[int]], MirrorMessage]]:
+    ) -> Optional[Dict[Tuple[int, Optional[int]], Optional[MirrorMessage]]]:
         """Resolve a t.me message URL to its known mirrors, one per
-        (target channel, target topic) pair that has an unambiguous one.
+        (target channel, target topic) pair; None for a pair with an ambiguous one.
 
         Returns ``None`` when the URL isn't a recognized t.me message link,
-        its username doesn't exist, or the referenced channel has no
-        configured mirror targets at all — in each case every fan-out target
-        must leave the link untouched regardless of ``fallback_link_url``.
+        its username doesn't exist, or the referenced channel is a public one
+        with no configured mirror targets, or a target itself — in each case
+        every fan-out target must leave the link untouched regardless of
+        ``fallback_link_url``. A private channel that isn't mirrored: an empty
+        map (the fallback) — only its own members could open the link.
         Otherwise returns a (possibly empty)
         ``{(mirror_channel, mirror_topic_id): MirrorMessage}`` map (empty
         after a transient username-resolution failure): a target/topic pair
@@ -566,11 +764,32 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
         # Find configured targets for the referenced source channel
         target_map = self._chat_mapping.get(referenced_channel_id, {})
         if not target_map:
-            return None
+            ours = any(referenced_channel_id in targets for targets in self._chat_mapping.values())
+            return None if username or ours else {}
 
         mirrors = await self._database.get_messages(msg_id, referenced_channel_id)
         candidates = [mm for mm in mirrors if mm.mirror_channel in target_map]
-        return self._unambiguous_mirror_per_channel(candidates)
+        if not candidates:
+            # A topic's link: its first message isn't copied, the topic is ours.
+            candidates = [
+                MirrorMessage(msg_id, referenced_channel_id, c.to_topic_id, target, c.to_topic_id, msg_id)
+                for target, configs in target_map.items() for c in configs
+                if c.from_topic_id == msg_id and c.to_topic_id is not None
+            ]
+        if not candidates:
+            for target in target_map:
+                try:
+                    root = await self._linked_comment_root(referenced_channel_id, msg_id, target)
+                except Exception as e:
+                    self._logger.warning(f"[Link rewrite]: couldn't look {url} up: {type(e).__name__}: {e}")
+                    return LINK_UNRESOLVED
+                if root is not None:
+                    candidates.append(MirrorMessage(msg_id, referenced_channel_id, root, target))
+        slots: Dict[Tuple[int, Optional[int]], Optional[MirrorMessage]] = {
+            (mm.mirror_channel, mm.mirror_topic_id): None for mm in candidates
+        }
+        slots.update(self._unambiguous_mirror_per_channel(candidates))
+        return slots
 
     async def _rewrite_links(
         self: "EventProcessor",
@@ -1310,10 +1529,14 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
         self._stopped()
         self._logger.info(f"{label}: {link}")
 
+        answered = _answered_id(first, chat_id)
+        if answered is not None and any(
+            c.comments_of is not None for configs in outgoing_chats.values() for c in configs
+        ):
+            # The comment it answers may still be on its way (it waits for its post).
+            await self._await_fanouts(chat_id, [answered])
         reply_to_messages: Dict[Tuple[int, Optional[int]], int] = (
-            await self._reply_target_mirrors(chat_id, first.reply_to_msg_id)
-            if first.is_reply
-            else {}
+            await self._reply_target_mirrors(chat_id, answered) if answered is not None else {}
         )
 
         # Copy quiz poll as simple poll
@@ -1372,6 +1595,8 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
         try:
             for outgoing_chat, configs in outgoing_chats.items():
                 for config in [c for c in configs if self._matches_from_topic(c, first)]:
+                    if config.comments_of is not None and discussion_post_id(first, config.comments_of) is not None:
+                        continue  # the channel's post: Telegram puts our copy's into our group
                     if self._already_mirrored_skip(
                         label, link, outgoing_chat, config, already_mirrored
                     ):
@@ -1427,6 +1652,31 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
                     reply_to, reply_to_topic_id = self._resolve_reply_target(
                         config, reply_to_messages, outgoing_chat
                     )
+                    if config.comments_of is not None and reply_to is None and first.is_reply:
+                        # The comment it answers isn't copied, or it's the post itself.
+                        try:
+                            reply_to, goes = await self._comment_reply_to(
+                                chat_id, first, outgoing_chat, config.comments_of
+                            )
+                        except (*FLOOD_ERRORS, PostNotCopiedYet):
+                            raise
+                        except Exception as e:
+                            if self._strict_media_errors:  # a replay: tried again, as a download
+                                raise MediaDownloadError(
+                                    f"{link}: its post not found ({type(e).__name__}: {e})", message_id=first.id,
+                                ) from e
+                            self._target_failed(
+                                f"{label}: {link}: its post not found for chat#{outgoing_chat}. "
+                                f"{type(e).__name__}: {e}",
+                                f"{type(e).__name__}: {e}",
+                            )
+                            continue
+                        if not goes:
+                            outcomes.filtered()
+                            self._logger.info(
+                                f"{label}: {link} comments a post with no copy, skipped for chat#{outgoing_chat}"
+                            )
+                            continue
                     send_to = self._send_album_to if album else self._send_message_to
                     if self._before_send is not None:
                         await self._before_send()
@@ -1558,8 +1808,11 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
             return
         await track_media(sent)
         # Not tracked, as a caption's tail (`_send_with_caption_split`): an edit
-        # reaches the first part. In the target's topic, as a new post (`_send_rich_to`'s rest).
+        # reaches the first part. In the target's topic, as a new post (`_send_rich_to`'s rest);
+        # a comment's — under the same post.
         rest_reply_to, rest_reply_to_topic_id = self._resolve_reply_target(config, {}, outgoing_chat)
+        if config.comments_of is not None:
+            rest_reply_to = reply_to
         for text, entities in tail:
             await self._send_tail_text(
                 outgoing_chat=outgoing_chat, text=text, entities=entities,
@@ -1588,8 +1841,10 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
         texts are sent (as `_send_with_caption_split` does), the texts after."""
         rest: list = []  # (text, entities, None) of a regular post's next parts
         # Only the first part is the reply (if the post is one): the rest are
-        # in the target's topic, as a new post.
+        # in the target's topic, as a new post; a comment's — under the same post.
         rest_reply_to, rest_reply_to_topic_id = self._resolve_reply_target(config, {}, outgoing_chat)
+        if config.comments_of is not None:
+            rest_reply_to = reply_to
 
         def rows(sent: list) -> List[MirrorMessage]:
             return [
@@ -1924,6 +2179,9 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
             if outgoing_message.mirror_id != parts_ids[0]:
                 continue  # a big video's next part: the text is the first one's
             configs = self._chat_mapping[chat_id][outgoing_message.mirror_channel]
+            if any(c.comments_of is not None and discussion_post_id(message, c.comments_of) is not None
+                   for c in configs):
+                continue  # the channel's post in its discussion group: Telegram edits ours itself
             configs_to_try = self._configs_to_try_for_topic(
                 configs,
                 outgoing_message.source_topic_id,
@@ -2306,6 +2564,11 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
         done_channels: List[int] = []
         for channel_id, mirror_ids in deleting_per_channel.items():
             try:
+                mirror_ids = deleting_per_channel[channel_id] = await self._without_roots(
+                    chat_id, channel_id, mirror_ids
+                )
+                if not mirror_ids:
+                    continue
                 await self._client.delete_messages(
                     entity=channel_id, message_ids=mirror_ids
                 )
@@ -2886,6 +3149,9 @@ class Mirroring:
         try:
             caught = 0
             sources = [s for s in self._chat_mapping if s in self._behind]
+            # comments last: they wait for their channel (``catching_up``)
+            sources.sort(key=lambda s: any(
+                c.comments_of is not None for cfgs in self._chat_mapping[s].values() for c in cfgs))
             done_id = 0  # the source's last post gone through: a flood goes on past it
             # every source's window counted now: a long flood on one doesn't move any
             floor = time.time() - self.CATCH_UP_MAX_SEC
@@ -2921,10 +3187,12 @@ class Mirroring:
                 except Exception as e:  # noqa: BLE001 - one source's failure: the others go on
                     self._logger.warning(f"[Catch-up]: chat#{source} skipped: {type(e).__name__}: {e}")
                 sources.pop(0)
+                self._processor.catching_up.discard(source)
                 done_id = 0
             if caught:
                 self._logger.info(f"[Catch-up]: {caught} post(s) from while the mirror was down gone through")
         finally:
+            self._processor.catching_up.clear()
             _floods_retried.reset(token)
 
     async def _sink_loop(self: "Mirroring", client: TelegramClient) -> None:
@@ -3039,6 +3307,7 @@ class Mirroring:
                     # (a first start, a new direction) has nothing to catch up
                     m._seen_at = load_live_seen(m._sink.key)
                     m._behind = {s for s in m._chat_mapping if s in m._seen_at and s != m._broadcast_channel}
+                    m._processor.catching_up = set(m._behind)
                     if m._behind:  # the broadcast channel: _sync_broadcast_channel's
                         tasks.append(asyncio.create_task(m._catch_up(client)))
                     tasks.append(asyncio.create_task(m._sink_loop(client)))

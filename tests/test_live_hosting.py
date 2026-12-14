@@ -154,8 +154,8 @@ def test_the_panel_finds_the_host_by_the_lock(session_pdir, tmp_path):
     assert status.host_of(b) == b
 
 
-def _cfg():
-    return DirectionConfig(disable_delete=False, disable_edit=False, filters=EmptyMessageFilter())
+def _cfg(**kw):
+    return DirectionConfig(disable_delete=False, disable_edit=False, filters=EmptyMessageFilter(), **kw)
 
 
 def test_one_client_mirrors_each_project_with_its_own_sink(tmp_path, monkeypatch):
@@ -303,6 +303,27 @@ def test_a_start_copies_what_the_sources_got_while_down(tmp_path, monkeypatch):
     seen = projects.load_live_seen("a")
     assert seen[-1099] == now - 600  # its posts: caught up at the next start
     assert min(seen[A_SRC], seen[src2], seen[new]) >= now  # the others: seen up till its stop
+
+
+def test_comments_are_caught_up_after_their_channel(tmp_path, monkeypatch):
+    """The comments' group first in the config, as a source of another direction:
+    its comments wait for the channel's posts."""
+    import time
+    now = time.time()
+    mirror = Mirroring(chat_mapping={B_SRC: {B_DST: [_cfg(comments_of=A_SRC)]}, A_SRC: {A_DST: [_cfg()]}},
+                       database=run(InMemoryDatabase()), client=object(),
+                       logger=logging.getLogger("test.catchup"), sink=LiveSink("a", None, {}))
+    mirror._seen_at, mirror._behind = {A_SRC: now - 600, B_SRC: now - 600}, {A_SRC, B_SRC}
+    mirror._processor.catching_up = {A_SRC, B_SRC}
+    copied = []
+
+    async def new_message(chat, message, link):
+        copied.append((chat, set(mirror._processor.catching_up)))
+
+    monkeypatch.setattr(mirror._processor, "new_message", new_message)
+    run(mirror._catch_up(_History(None, {s: [_post(1, s, now - 60)] for s in (A_SRC, B_SRC)})))
+    assert copied == [(A_SRC, {A_SRC, B_SRC}), (B_SRC, {B_SRC})]
+    assert not mirror._processor.catching_up
 
 
 def test_a_sources_seen_time_moves_once_it_is_caught_up_and_connected(tmp_path, monkeypatch):

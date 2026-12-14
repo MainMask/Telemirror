@@ -45,6 +45,10 @@ directions:
   - from: [-1000#3] # forwards from topic to topic
     to: [-1001#4]
 
+  - from: [-1004] # the discussion group (comments) of the channel -1001…
+    to: [-100204] # …into the discussion group of its copy -100203
+    comments_of: -1001
+
   - from: [-100226]
     to: [-1006, -1008]
     # Overwrite global settings

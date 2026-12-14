@@ -113,7 +113,11 @@ python -m telemirror.live                           # or: SESSION_FILE + .config
 
 The channels can also be set in the YAML, which wins over `.env`.
 
-`dedup_hours: N` (YAML, project-wide or per direction; ⚙️ Настройки проекта → 🧬 Без дублей) — a post isn't copied to a channel that got the same text and photos/videos (without media — the same text of 20+ characters) from another source within N hours. A re-uploaded photo is a different file and isn't caught. History replay honours it too.
+`dedup_hours: N` (YAML, project-wide or per direction; ⚙️ Настройки проекта → 🧬 Без дублей) — a post isn't copied to a channel that got the same text and photos/videos (without media — the same text of 20+ characters) from another source within N hours. A re-uploaded photo is a different file and isn't caught. History replay honours it too. Not for comments (`comments_of`).
+
+`comments_of: -100id` (YAML, a direction) — the source is the discussion group (comments) of this source channel, the target — the discussion group of that channel's target. Comments go under our copies of their posts; the channel's posts in the group aren't copied (Telegram puts ours there itself). Link our group to our channel **before** copying: posts sent earlier get no comments. The channel's direction must stand above this one. Not with `mode: forward`, `drip` (the channel's too) or topics. The replay reads the group without joining it; new comments reach the live mirror only if the account is a member.
+
+Links to messages of a project's sources (and to their topics and comments) lead to our copies, in whichever of the project's targets they are; without a copy, and for private chats that aren't copied, — to `fallback_link_url`.
 
 `footer: "🤝 [OTC](https://t.me/otc) | ⭐️ [Звёзды](https://t.me/stars)"` (YAML, project-wide or per direction; ⚙️ Настройки проекта → 📎 Подвал, a direction's card → 📎 Подвал) — added after each copied post's text (not to stickers, round videos, polls or dice), in Telegram markdown (`[text](url)`, `**bold**`, `__italic__`); in the panel links and bold made in Telegram are turned into it. A direction's own `footer:` replaces the project's, `footer: ''` (`0` in the panel) — none. It's kept on top of the direction's `filters:`, own or shared; `{` and `}` aren't allowed in it. A `mode: forward` direction doesn't take the project's; its own is refused. A text post it takes over 4096 characters is sent in parts, the footer ending the last; an edit then reaches only the first part.
 

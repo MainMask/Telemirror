@@ -259,6 +259,7 @@ _TOP_KEYS = {
 _DIRECTION_KEYS = {
     "from", "to", "filters", "mode", "disable_delete", "disable_edit",
     "past_mode", "send_delay", "fallback_link_url", "dedup_hours", "footer",
+    "comments_of",
 }
 _PAST_MODE_KEYS = {"send_delay", "since_date", "last_n", "full_history", "drip"}
 
@@ -412,6 +413,24 @@ for direction in yaml_config["directions"]:
     if not isinstance(direction, dict):
         raise ValueError(f"{YAML_CONFIG_FILE}: a direction is a mapping with from: and to:, got {direction!r}")
     _check_keys(direction, _DIRECTION_KEYS, f"direction from {direction.get('from')}")
+    # Its posts' copies are where the comments go: the channel is copied first.
+    comments_of = _channel_id(direction.get("comments_of"), "comments_of")
+    if comments_of is not None and comments_of not in CHAT_MAPPING:
+        raise ValueError(
+            f"direction from {direction.get('from')}: comments_of {comments_of} must be "
+            "the source of a direction above this one"
+        )
+    if comments_of is not None and (
+        direction.get("mode", yaml_config.get("mode")) == "forward"
+        or "drip" in (direction.get("past_mode") or {})
+        or any("#" in str(chat) for chat in [*direction["from"], *direction["to"]])
+    ):
+        # A forward can't go under a post, nor can a topic's message; a drip
+        # doesn't copy the channel's posts first.
+        raise ValueError(
+            f"direction from {direction.get('from')}: comments_of doesn't go with mode: forward, "
+            "past_mode: drip or topics"
+        )
     sources: list = direction["from"]
     targets: list = direction["to"]
     # Built once per direction (not per source/target pair), so every pair
@@ -469,8 +488,19 @@ for direction in yaml_config["directions"]:
                         direction.get("dedup_hours", yaml_config.get("dedup_hours", 0)),
                         ctx,
                     ),
+                    comments_of=comments_of,
                 )
             )
+
+# Once all the directions are read: the channel can have more below the comments'.
+for _commented in {_c.comments_of for _t in CHAT_MAPPING.values() for _cs in _t.values() for _c in _cs
+                   if _c.comments_of is not None}:
+    if any(_c.past_mode is not None and _c.past_mode.drip_interval is not None
+           for _cs in CHAT_MAPPING[_commented].values() for _c in _cs):
+        raise ValueError(
+            f"direction from {_commented}: past_mode: drip doesn't go with another direction's "
+            f"comments_of: {_commented} — its posts are copied before their comments"
+        )
 
 if BROADCAST_TARGETS is not None and not BROADCAST_CHANNEL:
     raise ValueError("BROADCAST_TARGETS requires BROADCAST_CHANNEL to be set")
@@ -494,6 +524,8 @@ if BROADCAST_CHANNEL:
                 continue
             for _tgt_id, _cfgs in _targets.items():
                 for _cfg in _cfgs:
+                    if _cfg.comments_of is not None:
+                        continue  # Telegram puts the channel's posts into its group itself
                     _all_broadcast_targets.setdefault(_tgt_id, set()).add(_cfg.to_topic_id)
 
     _bc_filter = EmptyMessageFilter()

@@ -91,6 +91,8 @@ def add_direction(
     if data.get("directions") is None:
         data["directions"] = CommentedSeq()
     data["directions"].append(d)
+    if full_history and any(x is d for x in _at_once(data)):
+        d["past_mode"].pop("drip", None)
 
 
 def delete_direction(data: Any, index: int, fp: str) -> None:
@@ -186,9 +188,9 @@ def replay_delays(data: Any) -> list:
 def _set_on_histories(data: Any, key: str, value: Any) -> int:
     """``past_mode[key]`` for every direction with a history; None removes it.
     Returns how many directions it touched."""
-    histories = _histories(data)
+    histories = _paced(data) if key == "drip" else _histories(data)
     if not histories:
-        raise ConfigError("no_history")
+        raise ConfigError("comments_pace" if _histories(data) else "no_history")
     for pm in histories:
         if value is None:
             pm.pop(key, None)
@@ -203,9 +205,24 @@ def set_replay_delay(data: Any, value: Optional[float]) -> int:
     return _set_on_histories(data, "send_delay", value)
 
 
+def _at_once(data: Any) -> list:
+    """The directions a pace can't go to: comments (``comments_of``) and their
+    channels — copied one after the other, not post by post in turns."""
+    channels = {ref_str(d["comments_of"]) for d in directions(data) if d.get("comments_of")}
+    return [d for d in directions(data)
+            if d.get("comments_of") or channels & {ref_str(s) for s in d.get("from") or []}]
+
+
+def _paced(data: Any) -> list:
+    """`_histories` a pace can go to."""
+    at_once = [id(d) for d in _at_once(data)]
+    return _histories({"directions": [d for d in directions(data) if id(d) not in at_once]})
+
+
 def replay_paces(data: Any) -> list:
-    """``past_mode.drip`` of each direction with a history (None = all at once)."""
-    return [pm.get("drip") for pm in _histories(data)]
+    """``past_mode.drip`` of each direction with a history (None = all at once)
+    it can go to."""
+    return [pm.get("drip") for pm in _paced(data)]
 
 
 def pace_key(value: Any) -> str:
@@ -214,7 +231,8 @@ def pace_key(value: Any) -> str:
 
 
 def set_replay_pace(data: Any, value: Optional[dict]) -> int:
-    """«N постов за M минут» for every direction with a history; None — all
+    """«N постов за M минут» for every direction with a history but comments
+    and their channels (`_at_once`); None — all
     at once again. Returns how many directions it touched."""
     return _set_on_histories(data, "drip", value)
 
@@ -242,13 +260,14 @@ def set_history(data: Any, value: Optional[dict]) -> None:
     if not directions(data):
         raise ConfigError("no_directions")
     shared = _shared_pace(data)
+    at_once = [id(d) for d in _at_once(data)]
     for d in directions(data):
         if value is None:
             d.pop("past_mode", None)
             continue
         d["past_mode"] = _with_pace(value, d.get("past_mode"))
         for k, v in shared.items():
-            if k not in d["past_mode"]:
+            if k not in d["past_mode"] and not (k == "drip" and id(d) in at_once):
                 d["past_mode"][k] = _copy(v)
 
 
