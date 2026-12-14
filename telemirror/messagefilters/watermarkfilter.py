@@ -230,7 +230,7 @@ class WatermarkRemovalFilter(MessageFilter):
     ):
         """Return the re-uploaded media, or None if nothing was produced."""
         with temp_path(".mp4") as tmp_out:
-            async with downloaded_tempfile(message, suffix=".mp4") as tmp_in:
+            async with downloaded_tempfile(message, suffix=".mp4", copies=2) as tmp_in:
                 semaphore = _get_video_encode_semaphore(config.max_concurrent_video_encodes)
                 async with semaphore:
                     # removal, when on, inside the stamp's encode: one pass, not two

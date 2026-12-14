@@ -34,7 +34,7 @@ not turned on there is only mirrored once it hosts the session itself.
 | `systemd/telemirror-bot.service` | the Telegram control panel bot (`python -m bot`) |
 | `systemd/journald.conf.d/telemirror.conf` | `SystemMaxUse=500M` — the journal won't fill up `/var` |
 | `polkit/50-telemirror.rules` | lets the `telemirror` user start/stop/restart (and reset-failed) our units — nothing else |
-| `cron.d/telemirror-tmp` | hourly cleanup of orphaned `/tmp/telemirror-tmp-*` files |
+| `cron.d/telemirror-tmp` | hourly cleanup of orphaned `/tmp/telemirror-tmp-*` files and directories |
 
 ## Requirements
 
@@ -50,7 +50,8 @@ not turned on there is only mirrored once it hosts the session itself.
   Installation); `install.sh` refuses to run without that venv active.
   Removing a source's watermark from photos needs torch, installed separately:
   see the main README.
-- `ffmpeg` in `PATH` (`apt install ffmpeg`) — for the video watermark.
+- `ffmpeg` in `PATH` (`apt install ffmpeg`) — for the video watermark, and to cut
+  videos over 2 GB into parts (an account without Premium).
 - PostgreSQL running locally (`postgresql.service`), with the `telemirror`
   database and role created and matching `.env` (all projects share it).
 - `.env` at the repo root: `DB_*`, `BOT_TOKEN`, `BOT_ADMINS` (alerts

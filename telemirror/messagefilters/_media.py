@@ -2,8 +2,10 @@
 
 import asyncio
 import contextvars
+import errno
 import logging
 import os
+import shutil
 import tempfile
 import time
 from collections import OrderedDict
@@ -22,8 +24,16 @@ from .base import FilterAction, FilterResult
 logger = logging.getLogger(__name__)
 
 # Telegram upload limit for accounts without a Premium subscription.
-# Larger files can't be re-uploaded through this session.
-UPLOAD_LIMIT_BYTES = 2 * 1024**3
+# Larger files can't be re-uploaded through this session. Not 2 GiB: 4000 parts
+# of 512 KiB (``upload_max_fileparts_default``) — a file between the two failed.
+UPLOAD_LIMIT_BYTES = 4000 * 512 * 1024
+
+# With less free, the disk is taken for full (the database is on it too) and
+# nothing is downloaded. What's left of it after a file within the upload limit
+# (~0.9 GB) stays free after any file.
+DISK_MIN_FREE = 3 * 10**9
+_DISK_POLL_SEC = 60
+_LIVE_DISK_WAIT_SEC = 1800  # the live mirror then loses the post; past_mode waits on
 
 # ~20 min of retries across 7 attempts. past_mode adds its own outer retry loop;
 # the live mirror relies on this budget alone before it degrades to the original.
@@ -58,6 +68,68 @@ class MediaDownloadError(Exception):
         super().__init__(*args)
         self.message_id = message_id
         self.failed_message_id = message_id
+
+
+class DiskSpaceError(MediaDownloadError):
+    """No room for the file. ``full``: True — on the whole disk (`DISK_MIN_FREE`:
+    past_mode waits for room, nothing would fit); False — only this one
+    doesn't fit; None — there was, but the disk filled meanwhile (both are worth
+    a few retries: room taken by other files comes back)."""
+
+    def __init__(self, *args, message_id: Optional[int] = None, full: Optional[bool]) -> None:
+        super().__init__(*args, message_id=message_id)
+        self.full = full
+
+
+class VideoCutError(MediaDownloadError):
+    """A big video can't be cut into parts (its codec, its keyframes): a retry
+    would download it for the same end. past_mode skips it and tells the admins."""
+
+
+# The temp files being used, by path: what each will take on the disk in all.
+_disk_taken: dict[str, int] = {}
+# Until when a live post waits for a full disk, by its (chat, message): one wait
+# for all its targets and filters. Emptied once there is room.
+_disk_waits: dict[tuple[int, int], float] = {}
+
+
+def _still_to_come() -> int:
+    """Bytes the other temp files will yet take of the disk's free space."""
+    return sum(
+        max(0, need - (os.path.getsize(path) if os.path.exists(path) else 0))
+        for path, need in _disk_taken.items()
+    )
+
+
+async def ensure_disk_space(message: EventMessage, need: int) -> None:
+    """Returns once ``need`` bytes of temp files fit, next to the other ones in
+    use — those are waited for, they go by themselves. Otherwise raises
+    `DiskSpaceError`; on a full disk the live mirror first waits for room (the
+    drip in it doesn't: ``strict_media_mode``, its replay waits)."""
+    link = private_message_link(message.chat_id, message.id)
+    warned = False
+    while True:
+        free = shutil.disk_usage(tempfile.gettempdir()).free
+        full = free < DISK_MIN_FREE
+        if not full and free - _still_to_come() - need >= DISK_MIN_FREE - UPLOAD_LIMIT_BYTES:
+            _disk_waits.clear()
+            return
+        if not _disk_taken:
+            if not full:
+                raise DiskSpaceError(
+                    f"{link}: not enough disk space ({need / 1e9:.1f} GB needed, {free / 1e9:.1f} GB free)",
+                    message_id=message.id, full=False,
+                )
+            now = time.monotonic()
+            until = _disk_waits.setdefault((message.chat_id, message.id), now + _LIVE_DISK_WAIT_SEC)
+            if strict_media_mode.get() or now >= until:
+                raise DiskSpaceError(
+                    f"{link}: the disk is full ({free / 1e9:.1f} GB free)", message_id=message.id, full=True
+                )
+            if not warned:
+                logger.warning("%s: the disk is full (%.1f GB free), waiting for room", link, free / 1e9)
+                warned = True
+        await asyncio.sleep(_DISK_POLL_SEC)
 
 
 async def fetch_fresh_media(client, chat_id: int, ids):
@@ -210,12 +282,21 @@ def reupload_errors(
                 return await fn(self, message, *args, **kwargs)
             except FLOOD_ERRORS:
                 raise
-            except MediaDownloadError:
-                if strict_media_mode.get():
-                    raise  # past_mode: keep the checkpoint put and retry the message
-                logger.warning(media_error_fmt, log_arg(message))
-                return fallback(message) if callable(fallback) else fallback
-            except Exception:
+            except Exception as e:
+                link = private_message_link(message.chat_id, message.id)
+                if isinstance(e, OSError) and e.errno == errno.ENOSPC:
+                    # filled meanwhile, by something else: not lost for that
+                    e = DiskSpaceError(f"{link}: {e}", message_id=message.id, full=None)
+                elif strict_media_mode.get() and (
+                    isinstance(e, (ConnectionError, asyncio.TimeoutError)) or is_collapsed_server_error(e)
+                ):
+                    # the upload's network or server trouble: as the download's
+                    e = MediaDownloadError(f"{link}: upload failed ({e})", message_id=message.id)
+                if isinstance(e, MediaDownloadError):
+                    if strict_media_mode.get():
+                        raise e  # past_mode: keep the checkpoint put and retry the message
+                    logger.warning(f"{media_error_fmt}: %s", log_arg(message), e)
+                    return fallback(message) if callable(fallback) else fallback
                 logger.exception(exception_fmt, log_arg(message))
                 return fallback(message) if callable(fallback) else fallback
 
@@ -424,8 +505,16 @@ def temp_path(suffix: str = ""):
 
 
 @asynccontextmanager
-async def downloaded_tempfile(message: EventMessage, suffix: str = ""):
-    """Download ``message``'s media to a temp file, yield its path, always clean up."""
+async def downloaded_tempfile(message: EventMessage, suffix: str = "", copies: int = 1):
+    """Download ``message``'s media to a temp file, yield its path, always clean up.
+    ``copies``: how many times its size the caller takes on the disk."""
+    size = getattr(getattr(getattr(message, "media", None), "document", None), "size", 0)
+    if size:
+        await ensure_disk_space(message, size * copies)
     with temp_path(suffix) as tmp_path:
-        await download_media_with_retry(message, file=tmp_path)
-        yield tmp_path
+        _disk_taken[tmp_path] = size * copies
+        try:
+            await download_media_with_retry(message, file=tmp_path)
+            yield tmp_path
+        finally:
+            del _disk_taken[tmp_path]

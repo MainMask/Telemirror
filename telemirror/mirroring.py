@@ -8,7 +8,7 @@ from collections import Counter
 from datetime import datetime, timezone
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from typing import Any, AsyncIterator, Awaitable, Callable, Coroutine, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, AsyncIterator, Awaitable, Callable, Coroutine, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from telethon import TelegramClient, errors, events, functions, utils
 from telethon.tl import types
@@ -885,6 +885,22 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
             if len({mm.source_topic_id for mm in rows}) == 1
         }
 
+    @staticmethod
+    def _copy_parts(mirror: MirrorMessage, rows: List[MirrorMessage]) -> List[int]:
+        """The ids, in order, of the messages `mirror`'s copy is made of, out of
+        its post's `rows`: several for a big video sent in parts
+        (`RestrictSavingContentBypassFilter`), the first one carrying the text.
+        A row from before `source_media_id` is taken for a copy of its own: it
+        may be another direction's (see `_unambiguous_mirror_per_channel`)."""
+        if mirror.source_media_id is None:
+            return [mirror.mirror_id]
+        return sorted(
+            m.mirror_id for m in rows
+            if m.source_media_id is not None
+            and (m.mirror_channel, m.mirror_topic_id, m.source_topic_id)
+            == (mirror.mirror_channel, mirror.mirror_topic_id, mirror.source_topic_id)
+        )
+
     async def _reply_target_mirrors(
         self: "EventProcessor", chat_id: int, reply_to_msg_id: int
     ) -> Dict[Tuple[int, Optional[int]], int]:
@@ -1087,7 +1103,7 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
         reply_to: Optional[int],
         reply_to_topic_id: Optional[int],
         config: DirectionConfig,
-        track_media: Callable[[types.Message], Awaitable[None]],
+        track_media: Callable[[Union[types.Message, List[types.Message]]], Awaitable[None]],
         apply_fresh_media: Callable[[List[types.TypeMessageMedia]], None],
         context_suffix: str = "",
     ) -> None:
@@ -1139,12 +1155,14 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
         # delivered — it must not depend on the tail's outcome to be recorded,
         # or a crash during the wait would make past_mode resend it.
         await track_media(outgoing_message)
+        sent = outgoing_message if isinstance(outgoing_message, list) else [outgoing_message]
+        first_id = next((m.id for m in sent if m is not None), None)
         for part, part_entities in text_parts(text, entities):  # a footer can take it over the limit
             await self._send_tail_text(
                 outgoing_chat=outgoing_chat,
                 text=part,
                 entities=part_entities,
-                reply_to_id=outgoing_message.id,
+                reply_to_id=first_id,
                 reply_to_topic_id=config.to_topic_id,
                 what="message",
                 context_suffix=context_suffix,
@@ -1461,21 +1479,25 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
         if config.mode == "copy" and isinstance(filtered.media, (type(None), types.MessageMediaWebPage)):
             (filtered.message, filtered.entities), *tail = text_parts(filtered.message, filtered.entities)
 
-        async def track_media(sent: types.Message) -> None:
+        async def track_media(sent: Union[types.Message, List[types.Message]]) -> None:
             await record([
                 MirrorMessage(
                     original_id=filtered.id,
                     original_channel=chat_id,
-                    mirror_id=sent.id,
+                    mirror_id=m.id,
                     mirror_channel=outgoing_chat,
                     mirror_topic_id=config.to_topic_id,
                     source_topic_id=config.from_topic_id,
                     source_media_id=source_media_id(message.media),
                 )
+                # several: a big video's parts (`RestrictSavingContentBypassFilter`)
+                for m in (sent if isinstance(sent, list) else [sent])
+                if m is not None  # Telegram didn't say which message a part became
             ])
 
         def apply_fresh_media(fresh: List[types.TypeMessageMedia]) -> None:
-            filtered.media = fresh[0]
+            if not isinstance(filtered.media, list):  # a big video's parts: uploads, see _keep_filter_uploads
+                filtered.media = fresh[0]
             # Also refresh the shared source message: every remaining fan-out
             # target for it copies from `message`, and would otherwise redo
             # this same refetch against the same stale reference once per
@@ -1895,6 +1917,12 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
         for outgoing_message in outgoing_messages:
             if copy_key(outgoing_message) in regular_copies:
                 continue  # another part of a copy already edited
+            parts_ids = (
+                self._copy_parts(outgoing_message, outgoing_messages) if message.rich_message is None
+                else [outgoing_message.mirror_id]
+            )
+            if outgoing_message.mirror_id != parts_ids[0]:
+                continue  # a big video's next part: the text is the first one's
             configs = self._chat_mapping[chat_id][outgoing_message.mirror_channel]
             configs_to_try = self._configs_to_try_for_topic(
                 configs,
@@ -1942,12 +1970,13 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
                     continue
 
                 message_copy = self.copy_message(message)
-                if not edit_media_allowed or (
+                if not edit_media_allowed or len(parts_ids) > 1 or (
                     outgoing_message.source_media_id is not None
                     and outgoing_message.source_media_id == current_media_id
                 ):
                     # The mirror's media won't be replaced: a voice
-                    # note/sticker can't be, and on a caption-only edit the
+                    # note/sticker can't be, nor one part of a big video by
+                    # another whole video, and on a caption-only edit the
                     # mirror already carries this media (processed when it
                     # was sent). Without media every re-uploading filter is a
                     # no-op, so nothing is downloaded, re-stamped or

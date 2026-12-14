@@ -562,7 +562,10 @@ def takes_caption(media) -> bool:
     The media as a re-uploading filter left it too (WatermarkRemovalFilter…: a
     photo an upload handle, a document an uploaded one), or a rich post's
     photo or document (``telemirror.richmessage``).
-    None: an edit's, whose copy keeps its media (`EventProcessor.edit_message`)."""
+    None: an edit's, whose copy keeps its media (`EventProcessor.edit_message`).
+    A list: a big video's parts (RestrictSavingContentBypassFilter)."""
+    if isinstance(media, list):
+        media = media[0]
     if isinstance(media, types.MessageMediaDocument):
         media = media.document
         if not isinstance(media, types.Document):

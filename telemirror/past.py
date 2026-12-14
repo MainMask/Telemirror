@@ -24,6 +24,7 @@ from telemirror.account import open_account
 from telemirror.config import CHAT_MAPPING, DB_URL, LOG_LEVEL, TELEMIRROR_PROJECT
 from telemirror.directions import DirectionConfig
 from telemirror.messagefilters import FilterAction, MediaDownloadError
+from telemirror.messagefilters._media import DISK_MIN_FREE, DiskSpaceError, VideoCutError
 from telemirror.mirroring import LINK_UNRESOLVED, EventProcessor, SendLater, caption_too_long
 from telemirror.misc.links import private_message_link
 from telemirror.notify import BotNotifier
@@ -52,6 +53,11 @@ _RETRY_DELAY = 3  # seconds between reconnect attempts
 # hold the live mirror down for hours).
 _MEDIA_RETRY_WAIT = 120  # seconds between retries
 _MEDIA_RETRY_LIMIT = 5
+_DISK_RETRY_WAIT = 60  # seconds between looks for room on a full disk
+# The admins are told of a full disk at most this often: each pair of a drip
+# meets it, and free space may hover around the limit.
+_DISK_NOTICE_EVERY = 3600
+_disk_notice_at: Optional[float] = None  # monotonic
 
 # A FloodWait that keeps recurring at the very same checkpoint (Telegram never
 # clears the throttle) would otherwise retry forever: the process stays alive
@@ -539,20 +545,41 @@ async def _wait_rest(last_sent: Optional[float], interval: float, logger: loggin
 
 
 async def _notify_skipped(source_id: int, message_id: int, unit: str, logger: logging.Logger,
-                          key: Optional[str] = None) -> None:
+                          key: Optional[str] = None, error: Optional[MediaDownloadError] = None) -> None:
     """Tell the panel's admins that past_mode gave up on one message (Telegram
-    couldn't serve the file). Best effort — must not break the replay loop.
+    couldn't serve the file, or what ``error`` says: no room for it on the
+    disk, a big video that can't be cut). Best effort — must not break the replay loop.
     ``unit``: whose journal its button opens — a drip's is the live mirror's.
     ``key``: the project (default: this process's)."""
     notifier = BotNotifier.from_env(key or TELEMIRROR_PROJECT, unit)
     if notifier is None:
         return
     link = private_message_link(source_id, message_id)
-    if not await notifier.send(
-        f"⚠️ Копирование истории пропустило пост {link}: Telegram так и не отдал его файл. "
-        "Перешлите его вручную, когда Telegram починится."
-    ):
+    if isinstance(error, DiskSpaceError):
+        reason = "его файлу не хватило места на диске сервера. Перешлите его вручную."
+    elif isinstance(error, VideoCutError):
+        reason = "его видео больше 2 ГБ, и разрезать его на части не удалось. Перешлите его вручную."
+    else:
+        reason = "Telegram так и не отдал или не принял его файл. Перешлите его вручную, когда Telegram починится."
+    if not await notifier.send(f"⚠️ Копирование истории пропустило пост {link}: {reason}"):
         logger.warning("could not tell the admins about the skipped post")
+
+
+async def _notify_disk_full(unit: str, logger: logging.Logger, key: Optional[str] = None) -> None:
+    """As `_notify_skipped`: the replay waits for room on the disk."""
+    global _disk_notice_at
+    if _disk_notice_at is not None and monotonic() - _disk_notice_at < _DISK_NOTICE_EVERY:
+        return
+    notifier = BotNotifier.from_env(key or TELEMIRROR_PROJECT, unit)
+    if notifier is None:
+        return
+    if await notifier.send(
+        f"⏸ Копирование истории на паузе: на диске сервера меньше {DISK_MIN_FREE / 1e9:.0f} ГБ. "
+        "Освободите место — оно продолжится само, посты не потеряются."
+    ):
+        _disk_notice_at = monotonic()
+    else:
+        logger.warning("could not tell the admins about the full disk")
 
 
 class _Stall:
@@ -593,7 +620,9 @@ async def _replay_with_retry(
     (mirroring re-raises both flood types). The checkpoint is saved as we go,
     so after sleeping we resume from where we left off.
     """
-    media, flood, transient = _Stall(), _Stall(), _Stall()
+    media, flood, transient, disk = _Stall(), _Stall(), _Stall(), _Stall()
+    assert cfgs[0].past_mode is not None
+    unit = "past" if cfgs[0].past_mode.drip_interval is None else "live"
     while True:
         try:
             return await _replay_direction(
@@ -628,20 +657,26 @@ async def _replay_with_retry(
             turns.give((source_id, target_id))  # the other pairs' posts meanwhile, if they can
             await asyncio.sleep(_TRANSIENT_RETRY_WAIT)
         except MediaDownloadError as e:
+            if isinstance(e, DiskSpaceError) and e.full:
+                # Every post with a file would be skipped: waited out, however long.
+                if disk.bump(await database.get_past_mode_checkpoint(source_id, target_id)) == 1:
+                    logger.error(f"{e} — waiting for room")
+                await _notify_disk_full(unit, logger, key)
+                if turns is not None:
+                    turns.give((source_id, target_id))
+                await asyncio.sleep(_DISK_RETRY_WAIT)
+                continue
             media_failures = media.bump(await database.get_past_mode_checkpoint(source_id, target_id))
-            if media_failures > _MEDIA_RETRY_LIMIT:
+            hopeless = isinstance(e, VideoCutError)
+            if hopeless or media_failures > _MEDIA_RETRY_LIMIT:
                 if e.message_id is None:
                     raise  # can't skip what we can't name
                 # failed_message_id is the message_id as raised
                 # (see MediaDownloadError.__init__), so this is never None here.
                 assert e.failed_message_id is not None
-                logger.error(
-                    f"{e} — {_MEDIA_RETRY_LIMIT} retries didn't help, "
-                    f"skipping message {e.failed_message_id} and moving on"
-                )
-                assert cfgs[0].past_mode is not None
-                unit = "past" if cfgs[0].past_mode.drip_interval is None else "live"
-                await _notify_skipped(source_id, e.failed_message_id, unit, logger, key)
+                tried = "" if hopeless else f"{_MEDIA_RETRY_LIMIT} retries didn't help, "
+                logger.error(f"{e} — {tried}skipping message {e.failed_message_id} and moving on")
+                await _notify_skipped(source_id, e.failed_message_id, unit, logger, key, e)
                 await database.set_past_mode_checkpoint(source_id, target_id, e.message_id)
                 media.n, media.at = 0, e.message_id
                 continue
@@ -758,6 +793,8 @@ async def _edit_links_pass(
                 entities_before = src_msg.entities
                 text_before = src_msg.message
                 for mirror in mirror_map[src_msg.id]:
+                    if mirror.mirror_id != EventProcessor._copy_parts(mirror, mirror_map[src_msg.id])[0]:
+                        continue  # a big video's next part: the text is the first one's
                     mirror_cfg = EventProcessor._config_for_topic(
                         copy_cfgs, mirror.source_topic_id, mirror.mirror_topic_id,
                         lambda c: False,

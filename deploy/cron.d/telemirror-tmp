@@ -7,5 +7,8 @@
 # _media.py / watermarkfilter.py) keeps this scoped to telemirror's own
 # files — plain 'tmp*' would also match any other tool's default-named temp
 # files sitting in the same shared /tmp on this host (e.g. postgresql).
-# -type f keeps it scoped to regular files only.
+# -type f keeps the first one scoped to regular files; the second one is for the
+# directories a big video's parts are cut into (restrictsavingfilter.py): a day,
+# their upload is long and doesn't touch them.
 19 * * * * root find /tmp -maxdepth 1 -type f -name 'telemirror-tmp-*' -mmin +180 -delete 2>/dev/null
+19 * * * * root find /tmp -maxdepth 1 -type d -name 'telemirror-tmp-*' -mmin +1440 -exec rm -rf {} + 2>/dev/null
