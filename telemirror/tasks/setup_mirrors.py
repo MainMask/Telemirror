@@ -76,7 +76,7 @@ def show_menu() -> str:
 _DE_SKLAD_VARIANTS = ("DÈ SKLAD", "DÉ SKLAD", "DE SKLAD")
 
 _BRAND = "Polyrate"
-_BRAND_SUFFIX = f"🍀 {_BRAND}"
+_BRAND_SUFFIX = f"❇️ {_BRAND}"
 _PIRATE_FLAG = "🏴‍☠️"
 
 # A "🏴‍☠️ DÈ SKLAD" trailer at the end of the title (the flag and spacing are optional).
@@ -94,7 +94,7 @@ def has_de_sklad(title: str) -> bool:
 def to_polyrate(title: str) -> str:
     """Donor title → recipient title.
 
-    Strips a "🏴‍☠️ DÈ SKLAD" trailer and appends "🍀 Polyrate". Titles with no
+    Strips a "🏴‍☠️ DÈ SKLAD" trailer and appends "❇️ Polyrate". Titles with no
     trailer (e.g. "Activity | …") simply get the suffix appended.
     """
     return f"{_DONOR_TRAILER_RE.sub('', title).rstrip()} {_BRAND_SUFFIX}"
@@ -172,9 +172,9 @@ assert _LIVE_KEYS.isdisjoint(_COURSE_KEYS), (
 def classify_donor(title: str) -> str:
     """"live" / "course" / "unknown" by the lists above (matched via name_key).
 
-    An already-created "🍀 Polyrate" recipient is never a donor: its name_key
+    An already-created "❇️ Polyrate" recipient is never a donor: its name_key
     matches the donor's, so exclude by the brand in the title instead — the
-    brand alone, a recipient renamed without the 🍀 included (no donor has it).
+    brand alone, a recipient renamed without the ❇️ included (no donor has it).
     """
     if _BRAND in title:
         return "unknown"
@@ -249,7 +249,7 @@ def report_unmatched(dialogs) -> None:
 
 
 def build_recipient_index(dialogs) -> dict:
-    """title → every "🍀 Polyrate"-named dialog with it (a channel and a
+    """title → every "❇️ Polyrate"-named dialog with it (a channel and a
     supergroup may share one: ``find_recipient`` picks by type)."""
     index: dict = defaultdict(list)
     for d in dialogs:
@@ -483,7 +483,7 @@ async def step_verify(client):
     for dlg in dialogs:
         title = dlg.title or ""
         key = name_key(title)
-        # an empty key = the title is exactly "🍀 Polyrate" (the brand cut out
+        # an empty key = the title is exactly "❇️ Polyrate" (the brand cut out
         # entirely): such channels would collapse into one false group
         if key and _BRAND_SUFFIX in title and not title.startswith("[DUPLICATE]"):
             groups[key].append(dlg)

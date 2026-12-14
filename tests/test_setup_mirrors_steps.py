@@ -10,7 +10,7 @@ from telemirror.tasks import setup_mirrors as sm
 from tests.conftest import run
 
 DONOR_ID, RECIP_ID = -1001111, -1002222
-DONOR_TITLE, RECIP_TITLE = "CRYPTO ANGEL 🏴‍☠️ DÈ SKLAD", "CRYPTO ANGEL 🍀 Polyrate"
+DONOR_TITLE, RECIP_TITLE = "CRYPTO ANGEL 🏴‍☠️ DÈ SKLAD", "CRYPTO ANGEL ❇️ Polyrate"
 
 
 def _entity(chat_id, title, forum):

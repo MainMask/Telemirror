@@ -91,7 +91,7 @@ directions:
       #     keywords: !!set
       #       ? "allowed_word"
       # - WatermarkRemovalFilter:      # strip the source's watermark and/or stamp your own
-      #                                # (Linux with torch only); requires mode: copy.
+      #                                # (Linux with torch, see README); requires mode: copy.
       #     remove_watermark: true     # detect + inpaint the source's mark (needs template_path)
       #     stamp_watermark: true      # overlay telemirror/watermark/my_watermark.png
       #     template_path: "/data/watermarks/channel_wm.png"

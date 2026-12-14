@@ -47,9 +47,9 @@ not turned on there is only mirrored once it hosts the session itself.
   `telemirror` user can run it:
   `UV_PYTHON_INSTALL_DIR=/usr/local/lib/uv-python uv python install 3.13`.
 - A venv at `/opt/telemirror/.venv`, made as the `telemirror` user (see
-  Installation); `install.sh` refuses to run without that venv active;
-  on Linux it also installs the CPU build of torch — LaMa needs it to remove a
-  source's watermark from photos; without it photos keep the watermark.
+  Installation); `install.sh` refuses to run without that venv active.
+  Removing a source's watermark from photos needs torch, installed separately:
+  see the main README.
 - `ffmpeg` in `PATH` (`apt install ffmpeg`) — for the video watermark.
 - PostgreSQL running locally (`postgresql.service`), with the `telemirror`
   database and role created and matching `.env` (all projects share it).

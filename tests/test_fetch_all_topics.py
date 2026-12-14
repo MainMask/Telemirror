@@ -27,9 +27,16 @@ class _Deleted:
         self.id = tid
 
 
+class _Message:
+    def __init__(self, mid, date):
+        self.id = mid
+        self.date = date
+
+
 class _Page:
-    def __init__(self, topics):
+    def __init__(self, topics, messages=()):
         self.topics = topics
+        self.messages = messages
 
 
 class _FakeClient:
@@ -90,6 +97,17 @@ def test_cursor_skips_deleted_tail_element():
     assert [t.id for t in topics] == list(range(99)) + [200]
     assert client.requests[1].offset_topic == 98
     assert client.requests[1].offset_id == 980  # _Topic(98).top_message
+
+
+def test_cursor_date_is_the_last_message_s_not_the_topic_s():
+    """Pages are ordered by each topic's last message. A cursor dated by the
+    topic's creation skipped the topics between the two dates."""
+    page1 = _Page([_Topic(i) for i in range(1, 101)], [_Message(1000, 5555)])
+    client = _FakeClient([page1, _Page([_Topic(200)])])
+    run(common.fetch_all_topics(client, -100))
+
+    assert client.requests[1].offset_id == 1000  # _Topic(100).top_message
+    assert client.requests[1].offset_date == 5555
 
 
 def test_a_cursor_that_goes_round_ends_the_paging():

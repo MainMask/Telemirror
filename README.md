@@ -90,12 +90,17 @@ On a Linux VPS under systemd (the supported way): see [Deployment](#deployment-s
 
 ```bash
 python3.13 -m venv .venv && source .venv/bin/activate
-bash install.sh                                     # works around simple-lama-inpainting's pillow pin
+bash install.sh
 TELEMIRROR_PROJECT=<key> python -m telemirror.live  # a project's mirror
 python -m telemirror.live                           # or: SESSION_FILE + .configs/mirror.config.yml
 ```
 
-> ⚠️ Watermark removal (LaMa) needs Linux with torch: there are no torch wheels for Intel Mac or for Python 3.13 on Apple Silicon. Without it, photos are copied with the watermark.
+> ⚠️ Removing a source's watermark from photos (`remove_watermark: true`) needs LaMa, which `install.sh` doesn't install (~790 MB); without it photos are copied with the watermark. Linux only: there are no torch wheels for Intel Mac or for Python 3.13 on Apple Silicon. In the active venv:
+>
+> ```bash
+> pip install "simple-lama-inpainting==0.1.2" --no-deps  # its pillow<10 pin doesn't build on Python 3.12+
+> pip install "torch==2.5.1" --index-url https://download.pytorch.org/whl/cpu
+> ```
 
 ## Optional settings
 
@@ -170,7 +175,7 @@ Run as `TELEMIRROR_PROJECT=<key> python -m telemirror.tasks.<task>` or from the 
 | `restrict_saving` | Turns on "Restrict Saving Content" in every target, live and course. |
 | `anonymize_groups` | In every supergroup where the account is admin: "Remain Anonymous", then "Hide Members" where allowed. |
 | `clear_channels` | Deletes all messages in the targets and resets their replay checkpoints, bindings and broadcast state, so the next start copies everything again. |
-| `setup_mirrors` | CLI-only wizard for the "🍀 Polyrate" set: finds the sources, creates target channels/topics with avatars, appends directions to the config (backup in `*.bak`). Safe to rerun after a FloodWait. |
+| `setup_mirrors` | CLI-only wizard for the "❇️ Polyrate" set: finds the sources, creates target channels/topics with avatars, appends directions to the config (backup in `*.bak`). Safe to rerun after a FloodWait. |
 
 ## Projects and the control panel (`bot/`)
 

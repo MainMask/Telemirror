@@ -230,3 +230,37 @@ def test_regular_document_is_still_renamed():
     names = [a.file_name for a in res.media.attributes
              if isinstance(a, types.DocumentAttributeFilename)]
     assert names == ["lecture - @CitadelClan.pdf"]
+
+
+@pytest.mark.parametrize("uploaded", [False, True])
+def test_audio_title_is_renamed_like_the_file(uploaded):
+    """A music file shows its title and performer in the player, not its name."""
+    attrs = [
+        types.DocumentAttributeAudio(duration=3, title="@src Talk 10", performer="@src"),
+        types.DocumentAttributeFilename(file_name="@src talk.mp3"),
+    ]
+    msg = _doc_message(_WorkingClient())
+    if uploaded:
+        msg.media = types.InputMediaUploadedDocument(
+            file="h", mime_type="audio/mpeg", attributes=attrs
+        )
+    else:
+        msg.media.document.attributes = attrs
+    _, res = run(DocumentFilenameFilter(suffix="@me", remove=["@src"])._process_message(
+        msg, events.NewMessage.Event
+    ))
+    audio, name = res.media.attributes
+    assert (audio.title, audio.performer, audio.duration) == ("Talk 10 - @me", None, 3)
+    assert name.file_name == "talk - @me.mp3"
+
+
+@pytest.mark.parametrize("title, expected", [
+    ("Chapter 4. Politics", "Chapter 4. Politics - @me"),  # a dot is no extension
+    ("Talk - @me", "Talk - @me"),
+    ("@src", "@me"),
+    (None, None),  # no title: the player shows the file name
+])
+def test_audio_title_edge_cases(title, expected):
+    f = DocumentFilenameFilter(suffix="@me", remove=["@src"])
+    (audio,) = f._patched([types.DocumentAttributeAudio(duration=3, title=title)])
+    assert audio.title == expected

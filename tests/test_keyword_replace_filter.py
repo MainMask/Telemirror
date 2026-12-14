@@ -219,3 +219,28 @@ def test_allow_with_keywords_passes_an_album_by_its_caption():
     album = [make_message("nothing here"), make_message("")]
     action, _ = run(f._process_album(album, events.NewMessage.Event))
     assert action is FilterAction.DISCARD
+
+
+def _post(text, *entities, media=None):
+    return types.Message(id=1, peer_id=types.PeerChannel(1), message=text, entities=list(entities), media=media)
+
+
+def test_a_cut_text_takes_its_formatting_with_it():
+    """A link or a mention whose whole text a rule cut isn't left behind with
+    a zero length."""
+    text = "Пост\n\nПодписаться"
+    message = _post(text, types.MessageEntityBold(0, 4), types.MessageEntityTextUrl(6, 11, "https://t.me/x"))
+    action, result = run(KeywordReplaceFilter({r"r'\s*Подписаться\Z'": ""}).process(message, events.NewMessage.Event))
+    assert action is FilterAction.CONTINUE and result.message == "Пост"
+    assert [(type(e), e.offset, e.length) for e in result.entities] == [(types.MessageEntityBold, 0, 4)]
+
+
+def test_a_post_cut_to_nothing_is_skipped():
+    """A text post that was only the cut signature has nothing to send; one
+    with media goes without a caption."""
+    cut = KeywordReplaceFilter({r"r'\s*Подписаться\Z'": ""})
+    assert run(cut.process(_post("Подписаться"), events.NewMessage.Event))[0] is FilterAction.DISCARD
+    preview = types.MessageMediaWebPage(types.WebPageEmpty(1))
+    assert run(cut.process(_post("Подписаться", media=preview), events.NewMessage.Event))[0] is FilterAction.DISCARD
+    action, result = run(cut.process(_post("Подписаться", media=types.MessageMediaPhoto()), events.NewMessage.Event))
+    assert action is FilterAction.CONTINUE and result.message == ""

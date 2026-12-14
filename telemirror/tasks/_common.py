@@ -72,11 +72,14 @@ async def fetch_all_topics(client, peer) -> list:
         if len(r.topics) < 100:
             return out
         # cursor is based on the last NON-deleted topic of the page: ForumTopicDeleted
-        # has no top_message/date, and a zero cursor would break pagination
+        # has no top_message/date, and a zero cursor would break pagination.
+        # Pages are ordered by each topic's last message, so the date is that
+        # message's: the topic's own (creation) date would skip topics
         last = real[-1] if real else r.topics[-1]
         off_t = last.id
         off_id = getattr(last, "top_message", 0) or 0
-        off_d = getattr(last, "date", 0) or 0
+        dates = {m.id: m.date for m in r.messages}
+        off_d = dates.get(off_id) or getattr(last, "date", 0) or 0
         await asyncio.sleep(0.3)
 
 

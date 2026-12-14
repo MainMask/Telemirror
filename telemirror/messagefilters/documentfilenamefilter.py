@@ -37,7 +37,9 @@ def _is_media_like(attributes) -> bool:
 class DocumentFilenameFilter(MessageFilter):
     """Rewrites the filename of mirrored documents.
 
-    Appends ``suffix`` and removes unwanted substrings (case-insensitive).
+    Appends ``suffix`` and removes unwanted substrings (case-insensitive);
+    an audio file's title gets the same treatment, its performer only loses
+    the substrings.
     Only documents that carry a ``DocumentAttributeFilename`` are affected;
     photos have none, and stickers, voice notes, round videos and GIFs pass
     through even when Telegram gives them one.
@@ -49,8 +51,10 @@ class DocumentFilenameFilter(MessageFilter):
     broadcast fan-out).
 
     Args:
-        suffix (str): text appended as ``{name} - {suffix}``.
-        remove (list[str]): substrings stripped from the filename.
+        suffix (str): text appended as ``{name} - {suffix}``, to the audio
+            title too.
+        remove (list[str]): substrings stripped from the filename and the
+            audio title/performer.
     """
 
     mutates_content = True
@@ -76,7 +80,9 @@ class DocumentFilenameFilter(MessageFilter):
 
     def _rename(self, name: str) -> str:
         stem, ext = os.path.splitext(name)
+        return f"{self._rename_stem(stem)}{ext}"
 
+    def _rename_stem(self, stem: str) -> str:
         # Idempotency: strip a suffix marker left by a previous pass (e.g.
         # cache hit, or reprocessing after RestrictSavingContentBypassFilter)
         # *before* `remove`-list cleanup runs, then re-append it
@@ -96,7 +102,27 @@ class DocumentFilenameFilter(MessageFilter):
         if self._suffix:
             stem = f"{stem} - {self._suffix}" if stem else self._suffix
 
-        return f"{stem}{ext}"
+        return stem
+
+    def _patched(self, attributes) -> list:
+        """The attributes with the new file name and a clean audio title."""
+        patched = []
+        for a in attributes:
+            if isinstance(a, types.DocumentAttributeFilename):
+                a = types.DocumentAttributeFilename(self._rename(a.file_name))
+            elif isinstance(a, types.DocumentAttributeAudio):
+                performer = a.performer
+                if performer and self._remove_regex:
+                    performer = self._remove_regex.sub("", performer).strip(" _-")
+                a = types.DocumentAttributeAudio(
+                    a.duration,
+                    a.voice,
+                    self._rename_stem(a.title) if a.title else None,
+                    performer or None,
+                    a.waveform,
+                )
+            patched.append(a)
+        return patched
 
     async def _process_message(
         self, message: EventMessage, event_type: Type[EventLike]
@@ -108,9 +134,7 @@ class DocumentFilenameFilter(MessageFilter):
         if isinstance(media, types.InputMediaUploadedDocument):
             if _is_media_like(media.attributes):
                 return FilterResult(FilterAction.CONTINUE, message)
-            for attr in media.attributes:
-                if isinstance(attr, types.DocumentAttributeFilename):
-                    attr.file_name = self._rename(attr.file_name)
+            media.attributes = self._patched(media.attributes)
             return FilterResult(FilterAction.CONTINUE, message)
 
         if not isinstance(media, types.MessageMediaDocument) or not isinstance(
@@ -140,14 +164,9 @@ class DocumentFilenameFilter(MessageFilter):
             )
             return FilterResult(FilterAction.CONTINUE, message)
 
-        attributes = [
-            types.DocumentAttributeFilename(file_name=new_name)
-            if isinstance(a, types.DocumentAttributeFilename)
-            else a
-            for a in doc.attributes
-        ]
-
-        uploaded = await self._reupload(message, new_name, doc, attributes)
+        uploaded = await self._reupload(
+            message, new_name, doc, self._patched(doc.attributes)
+        )
         if uploaded is not None:
             message.media = uploaded
 

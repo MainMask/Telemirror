@@ -579,7 +579,9 @@ def takes_caption(media) -> bool:
 
 
 class KeywordReplaceFilter(UpdateEntitiesParams, MessageFilter):
-    """Filter that maps keywords
+    """Filter that maps keywords. A post without media whose text the rules cut
+    to nothing is skipped.
+
     Args:
         keywords (dict[str, str]): Keywords map
     """
@@ -632,9 +634,13 @@ class KeywordReplaceFilter(UpdateEntitiesParams, MessageFilter):
                 regex, replacement, is_regex, filtered_text, filtered_entities
             )
 
-        message.entities = filtered_entities
+        # a text cut whole leaves its link or style with no length
+        message.entities = [e for e in filtered_entities if e.length > 0]
         message.message = filtered_text
 
+        no_media = message.media is None or isinstance(message.media, types.MessageMediaWebPage)
+        if not filtered_text.strip() and no_media and message.rich_message is None:
+            return FilterResult(FilterAction.DISCARD, message)  # nothing left to send
         return FilterResult(FilterAction.CONTINUE, message)
 
     def _apply_rule(

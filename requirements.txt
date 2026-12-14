@@ -1,8 +1,7 @@
 telethon==1.46.0
 opencv-python-headless==5.0.0.93
 pillow==12.3.0
-# simple-lama-inpainting: see install.sh (broken pillow<10 pin, install with --no-deps)
-# torch: transitive dep of simple-lama-inpainting — install.sh adds the CPU build on Linux
+# simple-lama-inpainting, torch: not installed, only for removing a source's watermark from photos — see README.md
 # ffmpeg: apt install ffmpeg
 cryptg==0.6.0
 psycopg[binary,pool]==3.3.5
