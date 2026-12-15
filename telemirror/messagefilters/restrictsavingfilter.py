@@ -4,16 +4,18 @@ import mimetypes
 import os
 import subprocess
 import tempfile
-from typing import List, Set, Type
+from typing import List, Optional, Set, Type
 
-from telethon import events
-from telethon.tl import types
+from telethon import errors, events, utils
+from telethon.tl import functions, types
 
 from ..hints import EventAlbumMessage, EventLike, EventMessage
 from ..misc.links import private_message_link
+from ..misc.telegram_client import FLOOD_ERRORS
 from ..misc.videosplit import async_split_video
 from ._media import (
     UPLOAD_LIMIT_BYTES,
+    CdnFileError,
     ReuploadCache,
     VideoCutError,
     cached_media_result,
@@ -116,6 +118,7 @@ class RestrictSavingContentBypassFilter(MessageFilter):
             "protection (chat_id=%s) — discarding"
         ),
         exception_fmt="RestrictSavingContentBypassFilter: bypass failed (chat_id=%s)",
+        cdn_fallback=False,
     )
     async def _reupload(self, message: EventMessage, event_type: Type[EventLike]):
         if isinstance(message.media, types.MessageMediaPhoto):
@@ -147,13 +150,34 @@ class RestrictSavingContentBypassFilter(MessageFilter):
             else (mimetypes.guess_extension(doc.mime_type) or "")
         )
 
-        async with downloaded_tempfile(message, suffix=suffix) as tmp_path:
-            handle = await message._client.upload_file(
-                tmp_path, file_name=filename or os.path.basename(tmp_path)
-            )
+        try:
+            async with downloaded_tempfile(message, suffix=suffix) as tmp_path:
+                handle = await message._client.upload_file(
+                    tmp_path, file_name=filename or os.path.basename(tmp_path)
+                )
+        except CdnFileError:
+            sticker = await self._sticker_from_set(message._client, doc)
+            if sticker is None:
+                raise
+            return sticker
         return types.InputMediaUploadedDocument(
             file=handle, mime_type=doc.mime_type, attributes=doc.attributes
         )
+
+    @staticmethod
+    async def _sticker_from_set(client, doc: types.Document) -> Optional[types.InputMediaDocument]:
+        """The same sticker as its set gives it: sent without a download, the
+        protected chat isn't its origin. None: not a sticker, or not in a set."""
+        sticker = next((a for a in doc.attributes if isinstance(a, types.DocumentAttributeSticker)), None)
+        if sticker is None or isinstance(sticker.stickerset, types.InputStickerSetEmpty):
+            return None
+        try:
+            found = await client(functions.messages.GetStickerSetRequest(stickerset=sticker.stickerset, hash=0))
+        except FLOOD_ERRORS:
+            raise
+        except errors.RPCError:  # the set is gone, or not given to us
+            return None
+        return next((utils.get_input_media(d) for d in found.documents if d.id == doc.id), None)
 
     @staticmethod
     def _can_split(

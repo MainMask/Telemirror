@@ -4,7 +4,9 @@ import time
 from typing import Awaitable, Callable, Optional
 
 from telethon import TelegramClient, errors, functions, utils
+from telethon.network import MTProtoSender
 from telethon.sessions import StringSession
+from telethon.tl.alltlobjects import LAYER
 
 from telemirror.misc.jsession import TDESKTOP_APP
 
@@ -13,6 +15,14 @@ logger = logging.getLogger(__name__)
 # The account-wide rate limits Telegram raises once a wait exceeds the
 # client's flood_sleep_threshold (shorter ones telethon sleeps out itself).
 FLOOD_ERRORS = (errors.FloodWaitError, errors.FloodPremiumWaitError)
+
+# Files kept in another data center come over a second connection to it.
+_DC_CONNECT_TIMEOUT_SEC = 120
+
+
+class CdnRedirectError(Exception):
+    """Telegram serves this file only from a CDN, which telethon can't use."""
+
 
 def is_collapsed_server_error(e: BaseException) -> bool:
     """Telethon's own retries of a server error spent: with
@@ -207,6 +217,49 @@ def new_tdesktop_client() -> TelegramClient:
     return client
 
 
+class MirrorClient(TelegramClient):
+    """Telethon's, with the endless waits for another server bounded — its
+    handshake has no time limit, and the watchdog's probe doesn't see it, the
+    main connection being alive — and the time of the last progress."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        # monotonic: Telegram's last answer to a request of the work itself
+        self.progress_at = time.monotonic()
+
+    async def _call(self, sender, request, ordered=False, flood_sleep_threshold=None):
+        result = await super()._call(sender, request, ordered, flood_sleep_threshold)
+        # `updates.*`: the watchdog's probe and telethon's own, they go on beside a hang
+        if type(request).__module__ != functions.updates.__name__:
+            self.progress_at = time.monotonic()
+        return result
+
+    async def _get_cdn_client(self, cdn_redirect):
+        # A CDN never answers telethon's handshake.
+        raise CdnRedirectError(f"the file is on the CDN {cdn_redirect.dc_id}")
+
+    async def _create_exported_sender(self, dc_id):
+        """As telethon's, within a time limit, and hung up if it fails: nobody
+        else knows this sender yet."""
+        sender = MTProtoSender(None, loggers=self._log)
+        try:
+            async with asyncio.timeout(_DC_CONNECT_TIMEOUT_SEC):
+                dc = await self._get_dc(dc_id)
+                await sender.connect(self._connection(
+                    dc.ip_address, dc.port, dc.id,
+                    loggers=self._log, proxy=self._proxy, local_addr=self._local_addr,
+                ))
+                auth = await self(functions.auth.ExportAuthorizationRequest(dc_id))
+                self._init_request.query = functions.auth.ImportAuthorizationRequest(id=auth.id, bytes=auth.bytes)
+                await sender.send(functions.InvokeWithLayerRequest(LAYER, self._init_request))
+        except BaseException as e:
+            await sender.disconnect()
+            if isinstance(e, TimeoutError):
+                raise TimeoutError(f"no answer from the data center {dc_id}") from e
+            raise
+        return sender
+
+
 def build_telegram_client(
     session_string: str,
     api_id: str,
@@ -219,7 +272,7 @@ def build_telegram_client(
     system_lang_code: Optional[str] = None,
     connection_retries: int,
     retry_delay: int,
-) -> TelegramClient:
+) -> MirrorClient:
     """Build a ``TelegramClient`` from the shared session and API credentials.
 
     No parse_mode: every text the client sends carries its own entities, so
@@ -233,7 +286,7 @@ def build_telegram_client(
     (``telemirror.past``) give up after a bounded window.
     """
     lang_kwargs = {"system_lang_code": system_lang_code} if system_lang_code else {}
-    client = TelegramClient(
+    client = MirrorClient(
         StringSession(session_string),
         api_id,
         api_hash,

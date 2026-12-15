@@ -9,11 +9,9 @@ import sys
 from contextlib import asynccontextmanager
 from typing import AsyncIterator, Optional, Tuple
 
-from telethon import TelegramClient
-
 from telemirror import config
 from telemirror.misc.session_lock import SessionBusy, lock_session
-from telemirror.misc.telegram_client import build_telegram_client, connect_with_timeout, logged_in
+from telemirror.misc.telegram_client import MirrorClient, build_telegram_client, connect_with_timeout, logged_in
 
 @asynccontextmanager
 async def open_account(
@@ -22,7 +20,7 @@ async def open_account(
     connection_retries: int = 5,
     retry_delay: int = 1,
     flood_sleep_threshold: Optional[int] = None,
-) -> AsyncIterator[Tuple[TelegramClient, object]]:
+) -> AsyncIterator[Tuple[MirrorClient, object]]:
     """Yields ``(client, me)``; exits the process with the holder's name when
     another process has the session (``telemirror.misc.session_lock``)."""
     if config.SESSION_FILE:

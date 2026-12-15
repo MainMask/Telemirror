@@ -16,7 +16,7 @@ from telemirror import past
 from telemirror.directions import DirectionConfig, PastModeConfig
 from telemirror.messagefilters import EmptyMessageFilter, MediaDownloadError, _media
 from telemirror.messagefilters import restrictsavingfilter as rsf
-from telemirror.messagefilters._media import UPLOAD_LIMIT_BYTES, DiskSpaceError, VideoCutError
+from telemirror.messagefilters._media import UPLOAD_LIMIT_BYTES, CdnFileError, DiskSpaceError, VideoCutError
 from telemirror.messagefilters.base import FilterAction
 from telemirror.misc import videosplit
 from telemirror.storage import InMemoryDatabase
@@ -235,6 +235,7 @@ def test_the_pause_is_told_once_an_hour(replay):
 @pytest.mark.parametrize("error, tries, reason", [
     (DiskSpaceError("filled", message_id=77, full=None), 6, "не хватило места"),
     (VideoCutError("codec", message_id=77), 1, "разрезать его на части не удалось"),
+    (CdnFileError("cdn", message_id=77), 1, "CDN"),
     (MediaDownloadError("timeout", message_id=77), 6, "Telegram так и не отдал"),
 ])
 def test_a_skipped_post_is_told_with_its_own_reason(replay, error, tries, reason):

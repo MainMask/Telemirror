@@ -18,7 +18,7 @@ from telethon.tl import types
 
 from ..hints import EventMessage
 from ..misc.links import private_message_link
-from ..misc.telegram_client import FLOOD_ERRORS, is_collapsed_server_error
+from ..misc.telegram_client import FLOOD_ERRORS, CdnRedirectError, is_collapsed_server_error
 from .base import FilterAction, FilterResult
 
 logger = logging.getLogger(__name__)
@@ -84,6 +84,11 @@ class DiskSpaceError(MediaDownloadError):
 class VideoCutError(MediaDownloadError):
     """A big video can't be cut into parts (its codec, its keyframes): a retry
     would download it for the same end. past_mode skips it and tells the admins."""
+
+
+class CdnFileError(MediaDownloadError):
+    """Telegram serves the file only from a CDN (``CdnRedirectError``): a retry
+    ends the same. past_mode skips the post and tells the admins."""
 
 
 # The temp files being used, by path: what each will take on the disk in all.
@@ -228,6 +233,9 @@ async def download_media_with_retry(message: EventMessage, **kwargs):
             # second FileReferenceExpiredError re-enters this except block
             # with `refreshed` already True and raises, above.
             continue
+        except CdnRedirectError as e:
+            link = private_message_link(message.chat_id, message.id)
+            raise CdnFileError(f"{link}: {e}", message_id=message.id) from e
         except (ConnectionError, asyncio.TimeoutError, ValueError) as e:
             transient = not isinstance(e, ValueError) or is_collapsed_server_error(e)
             if not transient:
@@ -257,6 +265,7 @@ def reupload_errors(
     media_error_fmt: str,
     exception_fmt: str,
     log_arg=lambda message: message.chat_id,
+    cdn_fallback: bool = True,
 ):
     """Decorator for a re-upload coroutine ``(self, message, *a, **kw) -> T``,
     applying the contract every re-uploading filter needs:
@@ -268,6 +277,10 @@ def reupload_errors(
       log_arg(message)`` and ``fallback`` is returned.
     - Any other exception is logged (with traceback) via ``exception_fmt %
       log_arg(message)`` and also returns ``fallback``.
+
+    A file on a CDN (``CdnFileError``) can't be downloaded at all: ``fallback``
+    under ``strict_media_mode`` too — the original is better than no post.
+    ``cdn_fallback=False``: there is no original to send, it propagates.
 
     ``fallback`` may be a plain value or a ``callable(message) -> T`` for a
     case that needs the message to build it (e.g. a distinct failure sentinel).
@@ -293,7 +306,7 @@ def reupload_errors(
                     # the upload's network or server trouble: as the download's
                     e = MediaDownloadError(f"{link}: upload failed ({e})", message_id=message.id)
                 if isinstance(e, MediaDownloadError):
-                    if strict_media_mode.get():
+                    if strict_media_mode.get() and not (cdn_fallback and isinstance(e, CdnFileError)):
                         raise e  # past_mode: keep the checkpoint put and retry the message
                     logger.warning(f"{media_error_fmt}: %s", log_arg(message), e)
                     return fallback(message) if callable(fallback) else fallback

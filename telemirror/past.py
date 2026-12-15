@@ -24,7 +24,7 @@ from telemirror.account import open_account
 from telemirror.config import CHAT_MAPPING, DB_URL, LOG_LEVEL, TELEMIRROR_PROJECT
 from telemirror.directions import DirectionConfig
 from telemirror.messagefilters import FilterAction, MediaDownloadError
-from telemirror.messagefilters._media import DISK_MIN_FREE, DiskSpaceError, VideoCutError
+from telemirror.messagefilters._media import DISK_MIN_FREE, CdnFileError, DiskSpaceError, VideoCutError
 from telemirror.mirroring import (
     LINK_UNRESOLVED, EventProcessor, PostNotCopiedYet, SendLater, caption_too_long, discussion_post_id,
 )
@@ -37,6 +37,7 @@ from telemirror.misc.message_groups import iter_message_groups
 from telemirror.misc.signals import cancel_on_sigterm
 from telemirror.misc.telegram_client import (
     FLOOD_ERRORS,
+    MirrorClient,
     cancel_and_await,
     connection_probe,
     is_collapsed_server_error,
@@ -62,6 +63,12 @@ _DISK_RETRY_WAIT = 60  # seconds between looks for room on a full disk
 # meets it, and free space may hover around the limit.
 _DISK_NOTICE_EVERY = 3600
 _disk_notice_at: Optional[float] = None  # monotonic
+
+# No answer from Telegram (a file's part is one) for this long: the admins are
+# told the replay is stuck. Cutting the biggest video takes minutes; a FloodWait
+# this long is worth a notice too.
+_STUCK_AFTER = 2 * 3600
+_STUCK_CHECK_EVERY = 60
 
 # A FloodWait that keeps recurring at the very same checkpoint (Telegram never
 # clears the throttle) would otherwise retry forever: the process stays alive
@@ -566,6 +573,8 @@ async def _notify_skipped(source_id: int, message_id: int, unit: str, logger: lo
         reason = "его файлу не хватило места на диске сервера. Перешлите его вручную."
     elif isinstance(error, VideoCutError):
         reason = "его видео больше 2 ГБ, и разрезать его на части не удалось. Перешлите его вручную."
+    elif isinstance(error, CdnFileError):
+        reason = "его файл лежит на CDN-сервере Telegram, откуда его не скачать. Перешлите его вручную."
     else:
         reason = "Telegram так и не отдал или не принял его файл. Перешлите его вручную, когда Telegram починится."
     if not await notifier.send(f"⚠️ Копирование истории пропустило пост {link}: {reason}"):
@@ -587,6 +596,27 @@ async def _notify_disk_full(unit: str, logger: logging.Logger, key: Optional[str
         _disk_notice_at = monotonic()
     else:
         logger.warning("could not tell the admins about the full disk")
+
+
+async def _notify_stuck(client: MirrorClient, logger: logging.Logger) -> None:
+    """Tell the admins, once each time, that the replay doesn't move: the
+    watchdog only sees that the connection is alive. Runs until cancelled."""
+    notifier = BotNotifier.from_env(TELEMIRROR_PROJECT, "past")
+    if notifier is None:
+        return
+    told = None
+    while True:
+        await asyncio.sleep(_STUCK_CHECK_EVERY)
+        at = client.progress_at
+        if at == told or monotonic() - at < _STUCK_AFTER:
+            continue
+        if await notifier.send(
+            f"⚠️ Копирование истории стоит на месте уже {_STUCK_AFTER / 3600:.0f} ч. "
+            "Возможно, Telegram просит подождать. Проверьте журнал."
+        ):
+            told = at
+        else:
+            logger.warning("could not tell the admins about the stuck replay")
 
 
 class _Stall:
@@ -674,7 +704,7 @@ async def _replay_with_retry(
                 await asyncio.sleep(_DISK_RETRY_WAIT)
                 continue
             media_failures = media.bump(await database.get_past_mode_checkpoint(source_id, target_id))
-            hopeless = isinstance(e, VideoCutError)
+            hopeless = isinstance(e, (VideoCutError, CdnFileError))
             if hopeless or media_failures > _MEDIA_RETRY_LIMIT:
                 if e.message_id is None:
                     raise  # can't skip what we can't name
@@ -1422,10 +1452,12 @@ async def _run(logger: logging.Logger) -> None:
             # watchdog checks the connection, not progress — a dead one gets
             # the unit restarted, and the replay resumes from its checkpoints.
             watchdog = asyncio.create_task(sdnotify.watchdog_loop(connection_probe(client, logger)))
+            stuck = asyncio.create_task(_notify_stuck(client, logger))
             try:
                 await _replay_all(client, database, pairs, logger)
             finally:
                 await cancel_and_await(watchdog)
+                await cancel_and_await(stuck)
     finally:
         sdnotify.notify("STOPPING=1")
         await database.close()
