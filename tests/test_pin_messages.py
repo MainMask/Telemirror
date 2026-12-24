@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import time
 
 import pytest
 from telethon import errors, events, utils
@@ -122,6 +123,25 @@ def test_a_copy_already_so_or_gone_doesnt_keep_the_channels_others(error, pinned
     run(proc.pin_messages(SOURCE, [7, 8], pinned))
     assert client.calls == [(what, TARGET_A, 71)]
     assert "Error" not in caplog.text
+
+
+@pytest.mark.parametrize("error, done", [
+    (ValueError("Request was unsuccessful 6 time(s)"), [10, 30]),
+    (errors.FloodWaitError(request=None), [10]),  # the next ones would only meet it too
+])
+@pytest.mark.parametrize("pinned, what", [(True, "pin"), (False, "unpin")])
+def test_one_pin_failing_doesnt_keep_the_channels_others(error, done, pinned, what, caplog):
+    class Client(_Client):
+        async def _call(self, what, entity, message):
+            if message == 20:
+                raise error
+            await super()._call(what, entity, message)
+
+    client = Client()
+    proc = _processor(client, {SOURCE: {TARGET_A: [_cfg()]}}, *ROWS)
+    run(proc.pin_messages(SOURCE, [1, 2, 3], pinned))
+    assert client.calls == [(what, TARGET_A, i) for i in done]
+    assert type(error).__name__ in caplog.text and "sync_pins" in caplog.text
 
 
 def test_a_pin_waits_for_the_copy_being_sent(monkeypatch):
@@ -291,3 +311,121 @@ def test_the_handler_takes_the_sources_pins_only(flag, pinned):
     run(dispatch(1000000005))  # the broadcast channel
     run(dispatch(1555555555))  # not a source
     assert seen == [(SOURCE, [7], pinned)]
+
+
+# ── after an outage ──────────────────────────────────────────────────────────
+
+class _Pins(_Client):
+    """``pins``: {chat: ids pinned there}; ``fails``: {chat: the errors to raise first}."""
+
+    def __init__(self, pins, fails=None, copies=()):
+        super().__init__(copies=copies)
+        self.pins, self.fails, self.asked = pins, fails or {}, []
+
+    async def get_messages(self, entity, ids=None, limit=None, filter=None):
+        if ids is not None:
+            return await super().get_messages(entity, ids)
+        self.asked.append(entity if filter is not None else ("posts", entity))
+        if filter is None:
+            return []  # no posts missed
+        if self.fails.get(entity):
+            raise self.fails[entity].pop(0)
+        return [types.Message(id=i, peer_id=utils.get_peer(entity), message="") for i in self.pins.get(entity, [])]
+
+
+def _caught_up(client, *rows, down_sec=3600, mapping=None):
+    db = run(InMemoryDatabase())
+    if rows:
+        run(db.insert_batch(list(rows)))
+    mirror = mirroring.Mirroring(
+        chat_mapping=mapping or {SOURCE: {TARGET_A: [_cfg()]}}, database=db, client=client,
+        logger=logging.getLogger("test.pins"),
+    )
+    mirror._seen_at = {s: time.time() - down_sec for s in mirror._chat_mapping}
+    mirror._behind = set(mirror._chat_mapping)
+    mirror._processor.catching_up = set(mirror._behind)
+    run(asyncio.wait_for(mirror._catch_up(client), 5))
+    return mirror
+
+
+ROWS = [MirrorMessage(i, SOURCE, i * 10, TARGET_A) for i in (1, 2, 3)]
+
+
+def test_pins_changed_during_an_outage_are_brought_in_line():
+    # 1 was unpinned, 2 stayed, 3 was pinned, 9 has no copy; 555: the user's own pin
+    client = _Pins({SOURCE: [9, 3, 2], TARGET_A: [555, 20, 10]})
+    mirror = _caught_up(client, *ROWS)
+    assert client.calls == [("pin", TARGET_A, 30), ("unpin", TARGET_A, 10)]
+    assert mirror._behind == set()
+
+
+def test_the_pins_are_left_after_a_short_restart():
+    client = _Pins({SOURCE: [3], TARGET_A: []})
+    _caught_up(client, *ROWS, down_sec=60)
+    assert client.calls == [] and client.asked == [("posts", SOURCE)]
+
+
+def test_a_source_without_pins_takes_none_off():
+    client = _Pins({SOURCE: [], TARGET_A: [10]})
+    _caught_up(client, *ROWS)
+    assert client.calls == []
+
+
+def test_a_post_sent_in_parts_is_in_line_with_its_first_one_pinned():
+    client = _Pins({SOURCE: [1], TARGET_A: [10]})
+    _caught_up(client, MirrorMessage(1, SOURCE, 10, TARGET_A), MirrorMessage(1, SOURCE, 11, TARGET_A))
+    assert client.calls == []
+
+
+def test_an_album_items_copy_shared_with_a_pinned_one_stays_pinned():
+    kept = types.Message(id=1, peer_id=utils.get_peer(SOURCE), message="", pinned=True)
+    client = _Pins({SOURCE: [1], TARGET_A: [100]}, copies=[kept])
+    _caught_up(client, MirrorMessage(1, SOURCE, 100, TARGET_A),
+               MirrorMessage(2, SOURCE, 100, TARGET_A, source_media_id=LEFT_OUT))
+    assert client.calls == []
+
+
+def test_the_comments_groups_pins_are_left():
+    client = _Pins({SOURCE: [], -1001000000009: [1], -1002000000009: []})
+    _caught_up(client, MirrorMessage(1, -1001000000009, 10, -1002000000009), mapping={
+        SOURCE: {TARGET_A: [_cfg()]}, -1001000000009: {-1002000000009: [_cfg(comments_of=SOURCE)]}})
+    assert client.calls == [] and -1001000000009 not in client.asked
+
+
+def test_one_target_unread_doesnt_keep_the_others_nor_the_source_behind(caplog):
+    client = _Pins({SOURCE: [1], TARGET_B: []}, fails={TARGET_A: [ValueError("no access")]})
+    mirror = _caught_up(
+        client, MirrorMessage(1, SOURCE, 10, TARGET_A), MirrorMessage(1, SOURCE, 80, TARGET_B),
+        mapping={SOURCE: {TARGET_A: [_cfg()], TARGET_B: [_cfg()]}})
+    assert ("pin", TARGET_B, 80) in client.calls
+    assert mirror._behind == set() and "no access" in caplog.text and "sync_pins" in caplog.text
+
+
+def test_a_source_whose_pins_arent_read_is_told_with_what_to_do(caplog):
+    client = _Pins({TARGET_A: []}, fails={SOURCE: [ConnectionError("lost")]})
+    mirror = _caught_up(client, *ROWS)
+    assert client.calls == [] and mirror._behind == set()
+    assert "lost" in caplog.text and "sync_pins" in caplog.text
+
+
+def test_a_flood_on_the_pins_is_waited_out_and_keeps_no_posts():
+    """Every source's posts first; the pins again after the wait, not the posts."""
+    flood = errors.FloodWaitError(request=None, capture=0)
+    other = SOURCE - 1
+    client = _Pins({SOURCE: [1], TARGET_A: []}, fails={SOURCE: [flood]})
+    mirror = _caught_up(client, *ROWS, mapping={SOURCE: {TARGET_A: [_cfg()]}, other: {TARGET_B: [_cfg()]}})
+    assert client.calls == [("pin", TARGET_A, 10)]
+    assert client.asked == [("posts", SOURCE), ("posts", other), SOURCE, SOURCE, TARGET_A, other]
+    assert mirror._behind == set()
+
+
+def test_a_source_whose_posts_failed_isnt_synced_and_stays_behind():
+    class Client(_Pins):
+        async def get_messages(self, entity, ids=None, limit=None, filter=None):
+            if filter is None:
+                raise ValueError("gone")
+            return await super().get_messages(entity, ids, limit, filter)
+
+    client = Client({SOURCE: [1], TARGET_A: []})
+    mirror = _caught_up(client, *ROWS)
+    assert client.asked == [] and mirror._behind == {SOURCE}

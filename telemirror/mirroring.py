@@ -2700,13 +2700,8 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
                 await self._await_fanouts(chat_id, message_ids)
                 rows = self._own(chat_id, await self._database.get_messages_batch(message_ids, chat_id))
 
-            # A post sent in parts: its first one (in each topic).
-            first: Dict[Tuple[int, Optional[int], int], int] = {}
-            for row in rows:
-                key = (row.mirror_channel, row.mirror_topic_id, row.original_id)
-                first[key] = min(first.get(key, row.mirror_id), row.mirror_id)
             per_channel: Dict[int, Set[int]] = {}
-            for (channel_id, _, _), mirror_id in first.items():
+            for (channel_id, _, _), mirror_id in self._first_copies(rows).items():
                 per_channel.setdefault(channel_id, set()).add(mirror_id)
 
             action = self._client.pin_message if pinned else self._client.unpin_message
@@ -2722,13 +2717,61 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
                             await action(channel_id, mirror_id)
                         except (errors.ChatNotModifiedError, errors.MessageIdInvalidError):
                             continue  # already so, or the copy is gone
+                        except FLOOD_ERRORS:
+                            raise  # the channel's next ones would only meet it too
+                        except Exception as e:  # noqa: BLE001 - one's failure: the others go on
+                            self._pin_failed(channel_id, pinned, e)
+                            continue
                         self._logger.info(f"[{'Pin' if pinned else 'Unpin'} message]: {channel_id}/{mirror_id}")
                 except Exception as e:
                     # A flood too: nothing would try it again, the other channels go on.
-                    self._logger.error(
-                        f"Error while {'pinning' if pinned else 'unpinning'} messages in chat#{channel_id}. "
-                        f"{type(e).__name__}: {e}"
-                    )
+                    self._pin_failed(channel_id, pinned, e)
+
+    def _pin_failed(self: "EventProcessor", channel_id: int, pinned: bool, error: Exception) -> None:
+        self._logger.error(
+            f"Error while {'pinning' if pinned else 'unpinning'} messages in chat#{channel_id}, "
+            f"run sync_pins (🛠 Инструменты). {type(error).__name__}: {error}"
+        )
+
+    @staticmethod
+    def _first_copies(rows: List[MirrorMessage]) -> Dict[Tuple[int, Optional[int], int], int]:
+        """What a pin goes on: of a post sent in parts, its first one (in each topic)."""
+        first: Dict[Tuple[int, Optional[int], int], int] = {}
+        for row in rows:
+            key = (row.mirror_channel, row.mirror_topic_id, row.original_id)
+            first[key] = min(first.get(key, row.mirror_id), row.mirror_id)
+        return first
+
+    async def sync_pins(self: "EventProcessor", chat_id: int) -> None:
+        """The pins and unpins of `chat_id` missed while the mirror was down. A
+        source without pins takes none off: maybe a failed answer (as the task
+        ``sync_pins``). Floods propagate."""
+        pinned = {m.id for m in await self._client.get_messages(
+            chat_id, filter=types.InputMessagesFilterPinned(), limit=None)}
+        if not pinned:
+            return
+        to_pin: Set[int] = set()
+        to_unpin: Set[int] = set()
+        for channel_id in self._chat_mapping[chat_id]:
+            try:
+                ours = {m.id for m in await self._client.get_messages(
+                    channel_id, filter=types.InputMessagesFilterPinned(), limit=None)}
+                rows = await self._database.get_messages_for_channel_pair(chat_id, channel_id)
+            except FLOOD_ERRORS:
+                raise
+            except Exception as e:  # noqa: BLE001 - one channel's failure: the others go on
+                self._logger.warning(
+                    f"[Pins]: chat#{channel_id} skipped, run sync_pins (🛠 Инструменты): {type(e).__name__}: {e}")
+                continue
+            for (_, _, original_id), mirror_id in self._first_copies(rows).items():
+                if original_id in pinned and mirror_id not in ours:
+                    to_pin.add(original_id)
+                elif original_id not in pinned and mirror_id in ours:
+                    to_unpin.add(original_id)
+        if to_pin:
+            await self.pin_messages(chat_id, sorted(to_pin), True)
+        if to_unpin:
+            await self.pin_messages(chat_id, sorted(to_unpin), False)
 
     async def _still_pinned(
         self: "EventProcessor", chat_id: int, message_ids: List[int], channel_id: int, mirror_ids: Set[int]
@@ -3065,6 +3108,8 @@ class Mirroring:
     # a crash, a history replay's pause, ⏹), at most this far back — copied
     # then; the ones it copied already are skipped (``already_mirrored``).
     CATCH_UP_MAX_SEC = 7 * 24 * 3600
+    # …and their pins, after being down this long: not at every nightly restart.
+    PINS_DOWN_SEC = 600
 
     def __init__(
         self: "Mirroring",
@@ -3286,8 +3331,12 @@ class Mirroring:
             caught = 0
             sources = [s for s in self._chat_mapping if s in self._behind]
             # comments last: they wait for their channel (``catching_up``)
-            sources.sort(key=lambda s: any(
-                c.comments_of is not None for cfgs in self._chat_mapping[s].values() for c in cfgs))
+            comments = {s for s in sources if any(
+                c.comments_of is not None for cfgs in self._chat_mapping[s].values() for c in cfgs)}
+            sources.sort(key=lambda s: s in comments)
+            # not the comments' pins: thousands, Telegram's own
+            pins = {s for s in sources if s not in comments and time.time() - self._seen_at[s] > self.PINS_DOWN_SEC}
+            copied: List[int] = []  # …of them, with the posts gone through
             done_id = 0  # the source's last post gone through: a flood goes on past it
             # every source's window counted now: a long flood on one doesn't move any
             floor = time.time() - self.CATCH_UP_MAX_SEC
@@ -3315,7 +3364,10 @@ class Mirroring:
                                 await self._processor.new_message(source, group, link)
                             done_id = max(m.id for m in items)
                             caught += 1
-                    self._behind.discard(source)
+                    if source in pins:
+                        copied.append(source)  # behind till its pins are done
+                    else:
+                        self._behind.discard(source)
                 except FLOOD_ERRORS as e:
                     self._logger.info(f"[Catch-up]: Telegram asks to wait {e.seconds} s — chat#{source} goes on then")
                     await asyncio.sleep(e.seconds)
@@ -3327,9 +3379,24 @@ class Mirroring:
                 done_id = 0
             if caught:
                 self._logger.info(f"[Catch-up]: {caught} post(s) from while the mirror was down gone through")
+            for source in copied:  # after every source's posts: a flood on pins doesn't hold them up
+                await self._catch_up_pins(source)
+                self._behind.discard(source)
         finally:
             self._processor.catching_up.clear()
             _floods_retried.reset(token)
+
+    async def _catch_up_pins(self: "Mirroring", source: int) -> None:
+        while True:
+            try:
+                return await self._processor.sync_pins(source)
+            except FLOOD_ERRORS as e:
+                self._logger.info(f"[Pins]: Telegram asks to wait {e.seconds} s — chat#{source} goes on then")
+                await asyncio.sleep(e.seconds)
+            except Exception as e:  # noqa: BLE001 - one source's failure: the others go on
+                self._logger.warning(
+                    f"[Pins]: chat#{source} skipped, run sync_pins (🛠 Инструменты): {type(e).__name__}: {e}")
+                return
 
     async def _sink_loop(self: "Mirroring", client: TelegramClient) -> None:
         while True:
