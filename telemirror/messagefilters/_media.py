@@ -451,8 +451,8 @@ def cached_media_result(
     (rename, size checks, attribute scans) on a fan-out target whose media a
     prior target already cached — `@cached_reupload`'s own single-flight
     cache alone only skips the expensive re-upload itself, not that up-front
-    work. Shared by every re-uploading filter (`WatermarkRemovalFilter`,
-    `DocumentFilenameFilter`, `RestrictSavingContentBypassFilter`) so this
+    work. Shared by the re-uploading filters (`WatermarkRemovalFilter`,
+    `DocumentFilenameFilter`) so this
     short-circuit is written once instead of identically copy-pasted into
     each `_process_message`.
     """

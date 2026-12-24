@@ -42,7 +42,7 @@ from telemirror.misc.telegram_client import (
     connection_probe,
     is_collapsed_server_error,
 )
-from telemirror.storage import Database, MirrorMessage, open_database
+from telemirror.storage import LEFT_OUT, WITHOUT_FILE, Database, MirrorMessage, open_database
 
 _LOG_EVERY = 25  # log progress every N messages/albums
 # A long caption's texts come right after its media (an album: 10 messages): `_caption_tail`.
@@ -240,6 +240,7 @@ async def _replay_direction(
     max_id: int = 0,
     live: Optional[EventProcessor] = None,
     chat_mapping: Optional[dict] = None,
+    on_too_big: Optional[Callable[[str], Awaitable[None]]] = None,
 ) -> int:
     """One pass over a channel's history for a (source, target) pair.
 
@@ -403,6 +404,7 @@ async def _replay_direction(
         strict_media_errors=True,  # exhausted transient download → retry, not degrade
         live=live,
         before_send=before_send if account is not None else None,
+        on_too_big=on_too_big,
     )
 
     processed = 0
@@ -581,6 +583,16 @@ async def _notify_skipped(source_id: int, message_id: int, unit: str, logger: lo
         logger.warning("could not tell the admins about the skipped post")
 
 
+async def _notify_too_big(unit: str, logger: logging.Logger, key: Optional[str], link: str) -> None:
+    """As `_notify_skipped`: a post went without its file (`EventProcessor`'s ``on_too_big``)."""
+    notifier = BotNotifier.from_env(key or TELEMIRROR_PROJECT, unit)
+    if notifier is not None and not await notifier.send(
+        f"📎 Копирование истории отправило пост {link} без файла: он больше 2 ГБ, без Premium его не отправить. "
+        "Добавьте файл вручную."
+    ):
+        logger.warning("could not tell the admins about the post without its file")
+
+
 async def _notify_disk_full(unit: str, logger: logging.Logger, key: Optional[str] = None) -> None:
     """As `_notify_skipped`: the replay waits for room on the disk."""
     global _disk_notice_at
@@ -664,7 +676,7 @@ async def _replay_with_retry(
         try:
             return await _replay_direction(
                 client, database, source_id, target_id, cfgs, logger, total, turns=turns, max_id=max_id,
-                live=live, chat_mapping=chat_mapping,
+                live=live, chat_mapping=chat_mapping, on_too_big=partial(_notify_too_big, unit, logger, key),
             )
         except FLOOD_ERRORS as e:
             flood_failures = flood.bump(await database.get_past_mode_checkpoint(source_id, target_id))
@@ -841,6 +853,8 @@ async def _edit_links_pass(
                 entities_before = src_msg.entities
                 text_before = src_msg.message
                 for mirror in mirror_map[src_msg.id]:
+                    if mirror.source_media_id == LEFT_OUT:
+                        continue  # its copy is another item's
                     if mirror.mirror_id != EventProcessor._copy_parts(mirror, mirror_map[src_msg.id])[0]:
                         continue  # a big video's next part: the text is the first one's
                     mirror_cfg = EventProcessor._config_for_topic(
@@ -868,6 +882,9 @@ async def _edit_links_pass(
                     )
                     if not text_changed and not url_changed:
                         continue  # no link this pass rewrites
+                    if mirror.source_media_id == WITHOUT_FILE:
+                        logger.warning(f"{prefix}: the copy {mirror.mirror_id} went without its file, not fixed")
+                        continue  # the edit would erase the note
 
                     # Same order as new_message: rewrite links, then the
                     # direction's filters — so text filters (KeywordReplace,
@@ -1075,6 +1092,9 @@ async def _fix_rich_links(
             return edited, False
         if urls_of(rewritten.rich_message.blocks) == urls_of(src_msg.rich_message.blocks):
             continue  # no link this pass rewrites: as `_edit_links_pass`
+        if any(r.source_media_id == WITHOUT_FILE for r in rows):
+            logger.warning(f"{prefix}: the copy of {src_msg.id} went without its file, not fixed")
+            continue
         try:
             copy = [c for c in await client.get_messages(target_id, ids=sorted(r.mirror_id for r in rows)) if c]
         except Exception as e:

@@ -7,7 +7,7 @@ posts to copy again."""
 import asyncio
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import List, Optional, Protocol
+from typing import List, Optional, Protocol, Set
 
 SENT, FILTERED, DUPLICATE, FAILED, PENDING = "sent", "filtered", "dup", "failed", "pending"
 ALL_CHATS = 0  # a Target.chat: the post broke off before any channel was tried
@@ -28,6 +28,8 @@ class Outcomes:
     def __init__(self) -> None:
         self.targets: List[Target] = []
         self.error: Optional[BaseException] = None  # what broke the fan-out off (logged, not raised)
+        # Goes without a file over the upload limit: the source id its text and the note go as.
+        self.noted: Set[int] = set()
 
     def expect(self, chat: int, topic: Optional[int]) -> None:
         self.targets.append(Target(chat, topic))

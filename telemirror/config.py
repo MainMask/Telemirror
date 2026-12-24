@@ -17,6 +17,8 @@ from telemirror.messagefilters import (
     CompositeMessageFilter,
     EmptyMessageFilter,
     MessageFilter,
+    RestrictSavingContentBypassFilter,
+    StripFooterFilter,
     WatermarkRemovalFilter,
 )
 from telemirror import messagefilters
@@ -141,6 +143,19 @@ def _validate_watermark_filter_order(
                 f"skip every image/video (no raw media left to process). "
                 f"Reorder the filters."
             )
+
+
+def _validate_strip_footer_order(filters: MessageFilter, context: str) -> None:
+    """RestrictSavingContentBypassFilter ends the text of a post it sends
+    without a too big file with a note: StripFooterFilter, cutting from the
+    end, would stop at it and leave the source's promo tail."""
+    kinds = [type(f) for f in _flat(filters)]
+    if (RestrictSavingContentBypassFilter in kinds
+            and StripFooterFilter in kinds[kinds.index(RestrictSavingContentBypassFilter):]):
+        raise ValueError(
+            f"{context}: StripFooterFilter must run before RestrictSavingContentBypassFilter — "
+            f"it would leave the source's promo tail on a post sent without its file. Reorder the filters."
+        )
 
 
 def _parse_chat_topic(value) -> tuple:
@@ -461,6 +476,7 @@ for direction in yaml_config["directions"]:
             _validate_watermark_filter_order(
                 _direction_filters, source, ctx
             )
+            _validate_strip_footer_order(_direction_filters, ctx)
 
             CHAT_MAPPING.setdefault(source, {}).setdefault(target, []).append(
                 DirectionConfig(

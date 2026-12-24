@@ -7,6 +7,7 @@ from telemirror.config import (
     _parse_chat_topic,
     _validate_forward_filters,
     _validate_mode,
+    _validate_strip_footer_order,
     _validate_watermark_filter_order,
 )
 from telemirror.messagefilters import (
@@ -111,6 +112,14 @@ def test_validate_forward_filters_checks_inside_composite():
     )
     with pytest.raises(ValueError, match="KeywordReplaceFilter"):
         _validate_forward_filters(composite, "forward", "src->dst")
+
+
+def test_the_promo_tail_is_cut_before_the_no_file_note_is_added():
+    strip, bypass = StripFooterFilter(), RestrictSavingContentBypassFilter()
+    _validate_strip_footer_order(CompositeMessageFilter([strip, bypass]), "src->dst")
+    _validate_strip_footer_order(strip, "src->dst")
+    with pytest.raises(ValueError, match="src->dst: StripFooterFilter"):
+        _validate_strip_footer_order(CompositeMessageFilter([bypass, strip]), "src->dst")
 
 
 def test_validate_watermark_filter_order_rejects_restrict_before_watermark():

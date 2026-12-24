@@ -10,6 +10,14 @@ from psycopg_pool import AsyncConnectionPool
 from .misc.lrucache import LRUCache
 
 
+# `MirrorMessage.source_media_id` of an album's item left out of the copy (its
+# file too big to send): the row leads its replies, comments and links to the copy.
+LEFT_OUT = 0
+# The same of a copy sent without a file too big: its text holds a note, maybe the
+# texts of the items left out, so an edit (it would erase them) doesn't reach it.
+WITHOUT_FILE = -1
+
+
 class MirrorMessage(NamedTuple):
     """
     Mirror message class contains id message mappings:
@@ -38,6 +46,8 @@ class MirrorMessage(NamedTuple):
             messagefilters/_media.py), or `None` (no such media, or a row
             written before this column existed). Lets `edit_message` tell a
             caption-only edit (same media) from a real media replacement.
+            `LEFT_OUT`: no copy of its own, `mirror_id` is another item's.
+            `WITHOUT_FILE`: a copy not to edit.
     """
 
     original_id: int

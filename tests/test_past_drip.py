@@ -696,7 +696,7 @@ def test_a_file_telegram_wont_serve_gives_the_turn_away_meanwhile(monkeypatch):
     free_while_waiting = []
 
     async def direction(client, db, src, tgt, cfgs, logger, total=None, turns=None, max_id=0, live=None,
-                        chat_mapping=None):
+                        chat_mapping=None, on_too_big=None):
         await turns.take((src, tgt))
         if not free_while_waiting:
             raise MediaDownloadError("t.me/c/1/5: exhausted", message_id=5)
@@ -721,7 +721,7 @@ def test_a_network_blip_mid_pass_is_retried_from_the_checkpoint(monkeypatch, fai
     calls, free_while_waiting = [], []
 
     async def direction(client, db, src, tgt, cfgs, logger, total=None, turns=None, max_id=0, live=None,
-                        chat_mapping=None):
+                        chat_mapping=None, on_too_big=None):
         await turns.take((src, tgt))
         calls.append(True)
         if len(calls) <= fails:
@@ -1004,7 +1004,7 @@ def test_telethons_spent_retries_mid_pass_are_waited_out_too(monkeypatch):
     calls, waits = [], []
 
     async def direction(client, db, src, tgt, cfgs, logger, total=None, turns=None, max_id=0, live=None,
-                        chat_mapping=None):
+                        chat_mapping=None, on_too_big=None):
         await turns.take((src, tgt))
         calls.append(True)
         if len(calls) == 1:
@@ -1026,7 +1026,7 @@ def test_a_bug_mid_pass_is_not_retried(monkeypatch):
     turns = past_mode._Turns(2)
 
     async def direction(client, db, src, tgt, cfgs, logger, total=None, turns=None, max_id=0, live=None,
-                        chat_mapping=None):
+                        chat_mapping=None, on_too_big=None):
         raise ValueError("a bug")
 
     monkeypatch.setattr(past_mode, "_replay_direction", direction)

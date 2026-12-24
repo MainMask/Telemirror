@@ -45,14 +45,14 @@ from telemirror.misc.topics import topic_id_of
 from telemirror.mixins import CopyEventMessage, UpdateEntitiesParams
 from telemirror.failed import ALL, CLEAR, take_requests
 from telemirror.notify import BotNotifier
-from telemirror.outcomes import OutcomeSink, Outcomes
+from telemirror.outcomes import SENT, OutcomeSink, Outcomes
 from telemirror.outcomes import current as current_outcomes
 from telemirror.projects import live_seen_path, load_live_seen, save_chat_names, write_json
 from telemirror.richmessage import (
     flat_parts, flatten, media_key, media_of, rewrite_urls, set_media, text_edits, text_parts, to_input,
 )
 from telemirror.sink import LiveSink
-from telemirror.storage import Database, MirrorMessage
+from telemirror.storage import LEFT_OUT, WITHOUT_FILE, Database, MirrorMessage
 
 
 # Matches t.me/c/{peer_id}/{msg_id} (private) and t.me/{username}/{msg_id}
@@ -189,6 +189,7 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
         sink: Optional[OutcomeSink] = None,
         live: Optional["EventProcessor"] = None,
         before_send: Optional[Callable[[], Awaitable[None]]] = None,
+        on_too_big: Optional[Callable[[str], Awaitable[None]]] = None,
     ) -> None:
         """Message event processor
 
@@ -214,6 +215,9 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
                 turn on the account (``telemirror.past.AccountPace``). It doesn't
                 wait (the fan-out holds what the live mirror's share): not the
                 post's turn — ``SendLater``.
+            on_too_big (optional): given the link of a post sent without its
+                file (over the upload limit) — a replay's notice: its warnings
+                aren't sent to the admins, as the live mirror's are.
         """
         self._chat_mapping = chat_mapping
         self._sink = sink
@@ -235,8 +239,10 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
         self._logger = logger
         self._strict_media_errors = strict_media_errors
         self._before_send = before_send
+        self._on_too_big = on_too_big
         # The account refused a rich post (RICH_MESSAGE_UNSUPPORTED: no Telegram
-        # Premium): the next ones go straight as regular posts, till a restart.
+        # Premium) or had its big video cut, a big file left out: the next ones
+        # go straight as regular posts, till a restart.
         self._rich_unsupported = False
         # Public t.me/<username> → Telethon peer id, resolved once per process.
         # Only successful resolutions are stored; a miss may become resolvable later.
@@ -420,6 +426,13 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
                     self._logger.error(
                         f"Could not record the outcome of {link}: {type(e).__name__}: {e}"
                     )
+            if outcomes.noted and any(t.state == SENT for t in outcomes.targets):
+                self._logger.warning(
+                    f"{link} скопирован без файла: он больше 2 ГБ, без Premium его не отправить. "
+                    "Добавьте файл вручную."
+                )
+                if self._on_too_big is not None:
+                    await self._on_too_big(link)
 
     async def _is_repeat(
         self: "EventProcessor", fp: Optional[str], outgoing_chat: int, config: DirectionConfig,
@@ -901,9 +914,26 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
     ) -> None:
         """`rich`'s photos and documents by their filtered `media`: one a
         filter re-uploaded (an ``upload_file`` handle, ``InputMediaUploaded*``)
-        is made a photo/document first — a rich post takes only those."""
+        is made a photo/document first — a rich post takes only those. A big
+        video cut into parts (a list: no Telegram Premium, so the post goes as
+        a regular one): the first in its block, the next after it in ``documents``.
+        None — a file too big to send (no Premium either): left out."""
         files = []
+        rest: Dict[int, list] = {}  # a first part's id → the next parts
         for m in media:
+            if isinstance(m, list):
+                self._rich_unsupported = True
+                m, *others = [
+                    (await self._client(functions.messages.UploadMediaRequest(peer=outgoing_chat, media=part))).document
+                    for part in m
+                ]
+                rest[m.id] = others
+                files.append(m)
+                continue
+            if m is None:
+                self._rich_unsupported = True
+                files.append(types.DocumentEmpty(id=0))
+                continue
             if isinstance(m, types.MessageMediaPhoto):
                 files.append(m.photo)
                 continue
@@ -915,6 +945,7 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
             uploaded = await self._client(functions.messages.UploadMediaRequest(peer=outgoing_chat, media=m))
             files.append(uploaded.photo if isinstance(uploaded, types.MessageMediaPhoto) else uploaded.document)
         set_media(rich, files)
+        rich.documents = [f for d in rich.documents for f in (d, *rest.get(d.id, []))]
 
     def _matches_from_topic(
         self: "EventProcessor", config: DirectionConfig, message: EventMessage
@@ -1576,6 +1607,7 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
 
         outcomes = current_outcomes.get() or Outcomes()
         delivered = False  # the current target's
+        left_out: List[int] = []  # the same
 
         async def record(
             outgoing_chat: int, config: DirectionConfig, rows: Optional[List[MirrorMessage]]
@@ -1588,7 +1620,12 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
             outcomes.sent()
             if rows is None:
                 return
-            inserted.extend(rows)
+            inserted.extend(
+                r._replace(source_media_id=WITHOUT_FILE) if r.original_id in outcomes.noted else r for r in rows
+            )
+            if rows:
+                # An album's items left out (a file too big): found by its replies, comments, links.
+                inserted.extend(rows[0]._replace(original_id=i, source_media_id=LEFT_OUT) for i in left_out)
             await flush_inserted()
             await self._remember_sent(fp, outgoing_chat, config, chat_id, ids)
 
@@ -1677,13 +1714,17 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
                                 f"{label}: {link} comments a post with no copy, skipped for chat#{outgoing_chat}"
                             )
                             continue
-                    send_to = self._send_album_to if album else self._send_message_to
+                    send_to, sent_source = self._send_album_to if album else self._send_message_to, source
+                    left_out = sorted({*ids} - {m.id for m in filtered}) if album else []
+                    if album and len(filtered) == 1 and (left_out or filtered[0].media is None):  # files too big
+                        send_to, filtered = self._send_message_to, filtered[0]
+                        sent_source = [m for m in source if m.id == filtered.id]
                     if self._before_send is not None:
                         await self._before_send()
                     delivered = False
                     await send_to(
                         chat_id=chat_id,
-                        source=source,
+                        source=sent_source,
                         link=link,
                         outgoing_chat=outgoing_chat,
                         config=config,
@@ -2174,9 +2215,11 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
         def copy_key(m: MirrorMessage) -> Tuple[int, Optional[int], Optional[int]]:
             return m.mirror_channel, m.mirror_topic_id, m.source_topic_id  # one direction's copy
 
-        regular_copies: Set[Tuple[int, Optional[int], Optional[int]]] = set()  # a rich post's, sent as regular
+        # handled whole: their other messages are skipped
+        done_copies: Set[Tuple[int, Optional[int], Optional[int]]] = set()
+        without_file = {copy_key(m) for m in outgoing_messages if m.source_media_id in (LEFT_OUT, WITHOUT_FILE)}
         for outgoing_message in outgoing_messages:
-            if copy_key(outgoing_message) in regular_copies:
+            if copy_key(outgoing_message) in done_copies:
                 continue  # another part of a copy already edited
             parts_ids = (
                 self._copy_parts(outgoing_message, outgoing_messages) if message.rich_message is None
@@ -2195,6 +2238,14 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
                 lambda c: c.disable_edit,
             )
             editing = next((c for c in configs_to_try if c.disable_edit is not True and c.mode != "forward"), None)
+            if editing is not None and copy_key(outgoing_message) in without_file:
+                done_copies.add(copy_key(outgoing_message))  # told once, not for each of its messages
+                self._logger.warning(
+                    f"{message_link} изменён в источнике, а наша копия "
+                    f"{private_message_link(outgoing_message.mirror_channel, outgoing_message.mirror_id)} — "
+                    "без файла больше 2 ГБ: правка в неё не внесена. Внесите её вручную, если нужна."
+                )
+                continue
             rich_copy = None
             if message.rich_message is not None and editing is not None:
                 try:
@@ -2208,7 +2259,7 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
                     continue
                 if rich_copy is None:
                     # Sent as a regular post (no Telegram Premium then): its texts.
-                    regular_copies.add(copy_key(outgoing_message))
+                    done_copies.add(copy_key(outgoing_message))
                     parts = [m for m in outgoing_messages if copy_key(m) == copy_key(outgoing_message)]
                     try:
                         await self._edit_regular_copy(chat_id, message, message_link, parts, editing, link_cache)
@@ -2547,6 +2598,8 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
         forgetting: Dict[Tuple[int, Optional[int]], List[int]] = {}
 
         for deleting_message in deleting_messages:
+            if deleting_message.source_media_id == LEFT_OUT:
+                continue  # its copy is another item's
             configs = self._chat_mapping[chat_id][deleting_message.mirror_channel]
             config = self._config_for_topic(
                 configs,
