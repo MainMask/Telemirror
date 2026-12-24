@@ -23,6 +23,13 @@ ALBUM_LIMIT = 10
 # Ids a block or a text keeps of the post's own photos/documents.
 _MEDIA_ID_FIELDS = ("photo_id", "video_id", "audio_id", "document_id", "poster_photo_id")
 
+# Texts Telegram marks itself: sent back so, the post is refused
+# (RICH_MESSAGE_RICH_TEXT_INVALID); sent as their text, it marks them again.
+_AUTO_TEXTS = (
+    types.TextMention, types.TextHashtag, types.TextCashtag, types.TextBotCommand, types.TextAutoUrl,
+    types.TextAutoEmail, types.TextAutoPhone, types.TextBankCard, types.TextTonAddress,
+)
+
 
 def walk(obj) -> Iterator[TLObject]:
     """Every TL object in `obj` (an object or a list of them), depth first."""
@@ -136,8 +143,9 @@ def set_media(rich: types.RichMessage, files: List[TLObject]) -> None:
 def to_input(rich: types.RichMessage) -> types.InputRichMessage:
     """What `rich` is sent as. A mention by user id (``TextMentionName``) becomes
     its text: it would need the user's access hash (``users``); so does a
-    button but a link one (a bot's callback… an account can't send). A button
-    row's such button is left out, a row of none but such buttons too."""
+    text Telegram marks itself (`_AUTO_TEXTS`) and a button but a link one
+    (a bot's callback… an account can't send). A button row's such button is
+    left out, a row of none but such buttons too."""
     rich.blocks[:] = [b for b in rich.blocks if not _dropped(b)]
     for node in walk(rich.blocks):
         for key, value in node.__dict__.items():
@@ -158,7 +166,7 @@ def _is_link_button(node) -> bool:
 
 
 def _unsendable(value) -> bool:
-    return isinstance(value, types.TextMentionName) or (
+    return isinstance(value, (types.TextMentionName, *_AUTO_TEXTS)) or (
         isinstance(value, types.TextButton) and not _is_link_button(value))
 
 

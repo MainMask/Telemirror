@@ -148,6 +148,34 @@ def test_to_input_keeps_blocks_and_photos():
     assert to_input(sample("bazza_4350").rich_message).blocks[0].text is not None
 
 
+@pytest.mark.parametrize("auto", [
+    types.TextMention, types.TextHashtag, types.TextCashtag, types.TextBotCommand, types.TextAutoUrl,
+    types.TextAutoEmail, types.TextAutoPhone, types.TextBankCard, types.TextTonAddress,
+])
+def test_to_input_sends_what_telegram_marks_itself_as_its_text(auto):
+    marked = auto(text=types.TextPlain("x"))
+    rich = _rich(
+        types.PageBlockParagraph(text=marked),
+        types.PageBlockParagraph(text=types.TextConcat(texts=[types.TextPlain("a "), marked])),
+    )
+
+    alone, among = to_input(rich).blocks
+
+    assert alone.text == types.TextPlain("x")
+    assert among.text.texts == [types.TextPlain("a "), types.TextPlain("x")]
+
+
+def test_to_input_sends_a_posts_hashtag_as_its_text():
+    """bazza_4350, refused with its TextHashtag: RICH_MESSAGE_RICH_TEXT_INVALID."""
+    rich = sample("bazza_4350").rich_message
+    text = flatten(rich)[0]
+
+    to_input(rich)
+
+    assert not [n for n in walk(rich.blocks) if isinstance(n, types.TextHashtag)]
+    assert flatten(rich)[0] == text
+
+
 def test_flatten_makes_a_regular_post():
     olimp = sample("olimp_75836")
     text, entities = flatten(olimp.rich_message)
@@ -931,6 +959,34 @@ def test_without_premium_the_rich_post_is_tried_once(monkeypatch):
 
     assert len(tried) == 1
     assert len(sent.calls) == 2 * 2 * 3  # 2 posts × 2 targets × 3 parts
+
+
+def test_with_premium_a_rich_post_telegram_refuses_goes_as_a_regular_one(monkeypatch):
+    """Another RICH_MESSAGE_* refusal (Premium on): that post goes regular, the
+    next rich post is tried as rich again."""
+    sent = _Sent(premium=True)
+    tried = []
+
+    async def send(client, entity, message, **kw):
+        if isinstance(message, types.Message) and message.rich_message is not None:
+            tried.append(message.id)
+            if len(tried) == 1:
+                raise errors.BadRequestError(None, "RICH_MESSAGE_RICH_TEXT_INVALID")
+        return await sent(client, entity, message, **kw)
+
+    monkeypatch.setattr(mirroring, "send_message", send)
+    db = run(InMemoryDatabase())
+    processor = _processor(db)
+    bazza = sample("bazza_4350")
+
+    run(processor.new_message(SOURCE, bazza, "link"))
+    following = sample("bazza_4350")
+    following.id += 1
+    run(processor.new_message(SOURCE, following, "link"))
+
+    assert ["rich" if t == "rich" else "text" for t, *_ in sent.calls] == ["text", "text", "text", "rich"]
+    assert len(run(db.get_messages(bazza.id, SOURCE))) == 3
+    assert tried == [bazza.id, following.id]
 
 
 def test_text_parts_keep_to_the_entities_limit_in_a_short_rich_text():

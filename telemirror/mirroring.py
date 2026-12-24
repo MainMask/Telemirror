@@ -1868,13 +1868,19 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
                         reply_to=reply_to, reply_to_topic_id=reply_to_topic_id,
                     )]
                 except errors.BadRequestError as e:
-                    if e.message != "RICH_MESSAGE_UNSUPPORTED":
+                    if not e.message.startswith("RICH_MESSAGE_"):
                         raise
-                self._rich_unsupported = True
-                self._logger.info(
-                    f"[New message]: {link} is a rich post, sent to chat#{outgoing_chat} "
-                    f"as a regular one (no Telegram Premium); so are the next ones till a restart"
-                )
+                    if e.message == "RICH_MESSAGE_UNSUPPORTED":
+                        self._rich_unsupported = True
+                        self._logger.info(
+                            f"[New message]: {link} is a rich post, sent to chat#{outgoing_chat} "
+                            f"as a regular one (no Telegram Premium); so are the next ones till a restart"
+                        )
+                    else:  # this post alone: the next rich ones are tried as rich
+                        self._logger.warning(
+                            f"[New message]: {link} is a rich post Telegram refused ({e.message}), "
+                            f"sent to chat#{outgoing_chat} as a regular one"
+                        )
             chunks, albums = flat_parts(filtered)
             parts: list = [("", [], album) for album in albums]
             if (parts and len(chunks) == 1 and not caption_too_long(chunks[0][0])
