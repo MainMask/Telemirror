@@ -2988,7 +2988,7 @@ class Mirroring:
     # At a start: the sources' posts since the mirror was last up (a restart,
     # a crash, a history replay's pause, ⏹), at most this far back — copied
     # then; the ones it copied already are skipped (``already_mirrored``).
-    CATCH_UP_MAX_SEC = 24 * 3600
+    CATCH_UP_MAX_SEC = 7 * 24 * 3600
 
     def __init__(
         self: "Mirroring",

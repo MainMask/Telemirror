@@ -365,7 +365,7 @@ def test_a_seen_file_that_cant_be_written_doesnt_stop_the_mirror(tmp_path, monke
 
 
 
-def test_a_catch_up_goes_back_a_day_at_most(monkeypatch):
+def test_a_catch_up_goes_back_a_week_at_most(monkeypatch):
     import time
     mirror = Mirroring(chat_mapping={A_SRC: {A_DST: [_cfg()]}}, database=run(InMemoryDatabase()),
                        client=object(), logger=logging.getLogger("test.catchup"))
@@ -378,7 +378,7 @@ def test_a_catch_up_goes_back_a_day_at_most(monkeypatch):
     mirror._seen_at, mirror._behind = {A_SRC: 0}, {A_SRC}  # down for weeks
     run(mirror._catch_up(client))
     ((_, start),) = client.asked
-    assert time.time() - start.timestamp() == pytest.approx(Mirroring.CATCH_UP_MAX_SEC, abs=5)
+    assert time.time() - start.timestamp() == pytest.approx(7 * 24 * 3600, abs=5)
 
 
 def test_a_first_start_catches_nothing_up(tmp_path, monkeypatch):
@@ -670,10 +670,10 @@ def test_a_long_flood_doesnt_move_the_catch_up_window(monkeypatch):
     mirror = Mirroring(chat_mapping={A_SRC: {A_DST: [_cfg()]}, B_SRC: {B_DST: [_cfg()]}},
                        database=run(InMemoryDatabase()),
                        client=object(), logger=logging.getLogger("test.catchup"))
-    # behind almost a day: an hour later, a window counted again would start after it —
+    # behind almost the most: an hour later, a window counted again would start after it —
     # A_SRC's own after its flood, B_SRC's after waiting for A_SRC's
-    almost_a_day = time.time() - Mirroring.CATCH_UP_MAX_SEC + 60
-    mirror._seen_at, mirror._behind = {A_SRC: almost_a_day, B_SRC: almost_a_day}, {A_SRC, B_SRC}
+    almost_the_most = time.time() - Mirroring.CATCH_UP_MAX_SEC + 60
+    mirror._seen_at, mirror._behind = {A_SRC: almost_the_most, B_SRC: almost_the_most}, {A_SRC, B_SRC}
     client = _History(None, {A_SRC: [_post(1, A_SRC, time.time() - 60)], B_SRC: [_post(2, B_SRC, time.time() - 60)]})
     calls = []
 
