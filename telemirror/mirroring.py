@@ -267,6 +267,8 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
         # Sources whose posts missed while the mirror was down are still to be
         # copied (``Mirroring._catch_up``): their posts' comments wait.
         self.catching_up: Set[int] = set()
+        # A source's pins and unpins: one at a time, in their order.
+        self._pin_locks: Dict[int, asyncio.Lock] = collections.defaultdict(asyncio.Lock)
         # (group, root, our group) whose root was waited for and didn't come:
         # the next comments under it look, but don't wait.
         self._rootless: Set[Tuple[int, int, int]] = set()
@@ -2682,6 +2684,66 @@ class EventProcessor(CopyEventMessage, UpdateEntitiesParams):
             except Exception as e:
                 self._logger.warning(f"Could not forget a deleted post: {type(e).__name__}: {e}")
 
+    @__handle_exceptions
+    async def pin_messages(
+        self: "EventProcessor", chat_id: int, message_ids: List[int], pinned: bool
+    ) -> None:
+        """Pin (or unpin) the copies of `message_ids`, as the source did."""
+        async with self._pin_locks[chat_id]:  # an unpin right after its pin: after it
+            while chat_id in self.catching_up:  # maybe a missed post, still to be copied
+                await asyncio.sleep(_CATCH_UP_LOOK_SEC)
+            # As delete_message's: the copies still being sent, an album not dispatched yet.
+            await self._await_fanouts(chat_id, message_ids)
+            rows = self._own(chat_id, await self._database.get_messages_batch(message_ids, chat_id))
+            if {row.original_id for row in rows} != set(message_ids):
+                await asyncio.sleep(_ALBUM_EVENT_GRACE_SEC)
+                await self._await_fanouts(chat_id, message_ids)
+                rows = self._own(chat_id, await self._database.get_messages_batch(message_ids, chat_id))
+
+            # A post sent in parts: its first one (in each topic).
+            first: Dict[Tuple[int, Optional[int], int], int] = {}
+            for row in rows:
+                key = (row.mirror_channel, row.mirror_topic_id, row.original_id)
+                first[key] = min(first.get(key, row.mirror_id), row.mirror_id)
+            per_channel: Dict[int, Set[int]] = {}
+            for (channel_id, _, _), mirror_id in first.items():
+                per_channel.setdefault(channel_id, set()).add(mirror_id)
+
+            action = self._client.pin_message if pinned else self._client.unpin_message
+            for channel_id, mirror_ids in per_channel.items():
+                try:
+                    if pinned:  # the channel's posts in its comments: Telegram pins them itself
+                        todo = await self._without_roots(chat_id, channel_id, sorted(mirror_ids))
+                    else:
+                        todo = sorted(mirror_ids - await self._still_pinned(
+                            chat_id, message_ids, channel_id, mirror_ids))
+                    for mirror_id in todo:
+                        try:
+                            await action(channel_id, mirror_id)
+                        except (errors.ChatNotModifiedError, errors.MessageIdInvalidError):
+                            continue  # already so, or the copy is gone
+                        self._logger.info(f"[{'Pin' if pinned else 'Unpin'} message]: {channel_id}/{mirror_id}")
+                except Exception as e:
+                    # A flood too: nothing would try it again, the other channels go on.
+                    self._logger.error(
+                        f"Error while {'pinning' if pinned else 'unpinning'} messages in chat#{channel_id}. "
+                        f"{type(e).__name__}: {e}"
+                    )
+
+    async def _still_pinned(
+        self: "EventProcessor", chat_id: int, message_ids: List[int], channel_id: int, mirror_ids: Set[int]
+    ) -> Set[int]:
+        """Of `mirror_ids`, `channel_id`'s copies of the unpinned `message_ids`, the ones another
+        item of the album, pinned still, has too (``LEFT_OUT``: one copy for both)."""
+        near = {i + d for i in message_ids for d in range(-9, 10)} - set(message_ids)  # an album: up to 10
+        shared = [row for row in await self._database.get_messages_batch(sorted(near), chat_id)
+                  if row.mirror_channel == channel_id and row.mirror_id in mirror_ids]
+        if not shared:
+            return set()
+        items = await self._client.get_messages(chat_id, ids=sorted({row.original_id for row in shared}))
+        still = {m.id for m in items if m and m.pinned}
+        return {row.mirror_id for row in shared if row.original_id in still}
+
 
 class NoticeLogHandler(logging.Handler):
     """Sends WARNING+ log records to the panel's admins (``BotNotifier``).
@@ -2851,6 +2913,7 @@ class EventHandlers:
         chats: List[int],
         processor: EventProcessor,
         notifier: Optional[BotNotifier] = None,
+        broadcast_channel: Optional[int] = None,
     ) -> None:
         """Message event handler
 
@@ -2860,6 +2923,7 @@ class EventHandlers:
             processor (`EventProcessor`): Event processor
             notifier (`BotNotifier`, optional): The panel's admins — private
                 messages to the account are reported to them
+            broadcast_channel (`int`, optional): Its pins stay its own, as in `sync_pins`
         """
         client.add_event_handler(self.on_new_message, events.NewMessage(chats=chats))
         client.add_event_handler(self.on_album, events.Album(chats=chats))
@@ -2868,6 +2932,10 @@ class EventHandlers:
         )
         client.add_event_handler(
             self.on_deleted_message, events.MessageDeleted(chats=chats)
+        )
+        self._pin_chats = set(chats) - {broadcast_channel}
+        client.add_event_handler(
+            self.on_pinned_messages, events.Raw(types.UpdatePinnedChannelMessages)
         )
         self._processor = processor
         self._notifier = notifier
@@ -2968,6 +3036,14 @@ class EventHandlers:
             chat_id=incoming_chat_id, message_ids=deleted_ids
         )
 
+    async def on_pinned_messages(
+        self: "EventHandlers", update: types.UpdatePinnedChannelMessages
+    ) -> None:
+        """A source's pin or unpin"""
+        chat_id = utils.get_peer_id(types.PeerChannel(update.channel_id))
+        if chat_id in self._pin_chats:
+            await self._processor.pin_messages(chat_id, update.messages, bool(update.pinned))
+
 
 class Mirroring:
     CONNECT_TIMEOUT_SEC = 30
@@ -3032,6 +3108,7 @@ class Mirroring:
         self._database = database
         self._client = client
         self._broadcast_channel = broadcast_channel
+        self._pin_tasks: Set[asyncio.Task] = set()  # strong refs, see `_retry`
         self._notifier = notifier
         self._sink = sink
         self._history = history
@@ -3313,6 +3390,11 @@ class Mirroring:
             await self._processor.new_album(chat_id=chat, album=messages, album_link=link)
         else:
             await self._processor.new_message(chat_id=chat, message=messages[0], message_link=link)
+        # Pinned while it had no copy. Not awaited: it may wait for the catch-up, the sink's loop mustn't.
+        if chat != self._broadcast_channel and (pinned := [m.id for m in messages if m.pinned]):
+            task = asyncio.create_task(self._processor.pin_messages(chat, pinned, True))
+            self._pin_tasks.add(task)
+            task.add_done_callback(self._pin_tasks.discard)
 
     async def __connect_client(self: "Mirroring", client: TelegramClient) -> None:
         mirrors = [self, *self._others]
@@ -3358,6 +3440,7 @@ class Mirroring:
                     processor=m._processor,
                     # the account's private messages: told once
                     notifier=self._notifier if m is self else None,
+                    broadcast_channel=m._broadcast_channel,
                 )
 
             for m in mirrors:

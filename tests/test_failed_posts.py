@@ -2,6 +2,7 @@
 the list (failed.json) and its summary notice, and the panel's requests copy
 them again."""
 
+import asyncio
 import json
 import logging
 import os
@@ -297,6 +298,42 @@ def test_retry_sends_only_to_the_channels_without_it(project_dir, monkeypatch):
     run(mirror._handle_requests(client))
     assert sent_to == [T2]
     assert sink.failed.entries == []  # copied, and the gone one forgotten
+
+
+@pytest.mark.parametrize("pinned, broadcast, pins", [
+    (True, None, [(T1, 501)]), (False, None, []), (True, SOURCE, []),
+])
+def test_a_retried_post_pinned_in_the_source_is_pinned(project_dir, monkeypatch, pinned, broadcast, pins):
+    async def send(client, entity, message, **kw):
+        return _sent(entity)
+
+    monkeypatch.setattr(mirroring, "send_message", send)
+    monkeypatch.setattr(mirroring, "_CATCH_UP_LOOK_SEC", 0.01)
+    done = []
+
+    class Client(_Client):
+        async def pin_message(self, entity, message):
+            done.append((entity, message))
+
+    msg = make_message("x")
+    msg.pinned = pinned
+    sink = LiveSink("p", None, {SOURCE: {T1: []}})
+    sink.failed.upsert(SOURCE, [1], "l1", [_target(T1)])
+    client = Client({1: msg})
+    mirror = Mirroring(chat_mapping={SOURCE: {T1: [_cfg()]}}, database=run(InMemoryDatabase()), client=client,
+                       logger=logging.getLogger("test.failed"), sink=sink, broadcast_channel=broadcast)
+    mirror._processor.catching_up.add(SOURCE)
+    failed.request("p", failed.ALL)
+
+    async def scenario():
+        # the pin waits for the catch-up, the sink's loop doesn't wait for the pin
+        await asyncio.wait_for(mirror._handle_requests(client), 1)
+        assert done == []
+        mirror._processor.catching_up.clear()
+        await asyncio.sleep(0.1)
+
+    run(scenario())
+    assert done == pins
 
 
 def test_retry_failing_again_stays_listed(project_dir, monkeypatch):

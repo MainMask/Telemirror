@@ -4,7 +4,7 @@ Telegram channel mirror on the client API (Telethon).
 
 ![Python](https://img.shields.io/badge/python-3.13%2B-blue)
 
-- Live copying of posts, edits and deletes
+- Live copying of posts, edits, deletes and pins
 - Channels, chats and forum topics: one-to-one, many-to-one, many-to-many
 - Filters: word replacement, formatting, skipping by keyword, watermark removal and more
 - History replay, maintenance tasks and a Telegram control panel
@@ -175,7 +175,7 @@ Run as `TELEMIRROR_PROJECT=<key> python -m telemirror.tasks.<task>` or from the 
 | Task | What it does |
 |---|---|
 | `check_access` | Read-only: the account sees every source and may post in every target (topics aren't checked). Writes `projects/<key>/access.json`. |
-| `sync_pins` | Mirrors the sources' pins onto the targets (needs PostgreSQL and a prior history replay). Also unpins what the source unpinned; `--additive` doesn't. `--max-pins N`, `--only DONOR_ID`. |
+| `sync_pins` | Mirrors the sources' pins onto the targets (needs PostgreSQL and a prior history replay). Also unpins what the source unpinned; `--additive` doesn't. The live mirror copies new pins itself, but not ones made while it was down: run this after. `--max-pins N`, `--only DONOR_ID`. |
 | `restrict_saving` | Turns on "Restrict Saving Content" in every target, live and course. |
 | `anonymize_groups` | In every supergroup where the account is admin: "Remain Anonymous", then "Hide Members" where allowed. |
 | `clear_channels` | Deletes all messages in the targets and resets their replay checkpoints, bindings and broadcast state, so the next start copies everything again. |
