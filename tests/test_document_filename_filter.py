@@ -219,6 +219,58 @@ def test_media_like_already_uploaded_documents_keep_their_name(kind):
     assert [getattr(a, "file_name", None) for a in msg.media.attributes] == before
 
 
+@pytest.mark.parametrize("uploaded", [False, True])
+@pytest.mark.parametrize("name, expected", [
+    ("@src _record.ogg", "record.ogg"), ("@src.ogg", "@me.ogg"),
+])
+@pytest.mark.parametrize("kind", ["voice", "round", "gif"])
+def test_media_like_name_only_loses_the_fragment(kind, name, expected, uploaded):
+    """A saved voice note or GIF shows its name: the source's mark goes, no
+    suffix comes, and it stays a voice note or a GIF."""
+    *rest, _ = _MEDIA_LIKE[kind]
+    attrs = [*rest, types.DocumentAttributeFilename(file_name=name)]
+    client = _WorkingClient()
+    msg = _doc_message(client)
+    if uploaded:
+        msg.media = types.InputMediaUploadedDocument(file="h", mime_type="x/y", attributes=attrs)
+    else:
+        msg.media.document.attributes = attrs
+    _, res = run(DocumentFilenameFilter(suffix="@me", remove=["@src"])._process_message(
+        msg, events.NewMessage.Event
+    ))
+    assert isinstance(res.media, types.InputMediaUploadedDocument)
+    assert [a.to_dict() for a in res.media.attributes[:-1]] == [a.to_dict() for a in rest]
+    assert res.media.attributes[-1].file_name == expected
+    assert client.download_calls == (0 if uploaded else 1)
+
+
+def test_media_like_name_without_the_fragment_is_not_uploaded_again():
+    client = _WorkingClient()
+    msg = _doc_message(client)
+    msg.media.document.attributes = [
+        types.DocumentAttributeAudio(duration=3, voice=True),
+        types.DocumentAttributeFilename(file_name="_voice-.ogg"),
+    ]
+    original = msg.media
+    _, res = run(DocumentFilenameFilter(suffix="@me", remove=["@src"])._process_message(
+        msg, events.NewMessage.Event
+    ))
+    assert res.media is original and client.download_calls == 0
+
+
+def test_sticker_keeps_its_name_and_its_set():
+    client = _WorkingClient()
+    msg = _doc_message(client)
+    msg.media.document.attributes = [
+        _MEDIA_LIKE["sticker"][0], types.DocumentAttributeFilename(file_name="@src.webp"),
+    ]
+    original = msg.media
+    _, res = run(DocumentFilenameFilter(suffix="@me", remove=["@src"])._process_message(
+        msg, events.NewMessage.Event
+    ))
+    assert res.media is original and client.download_calls == 0
+
+
 def test_regular_document_is_still_renamed():
     client = _WorkingClient()
     _, res = run(

@@ -22,10 +22,10 @@ logger = logging.getLogger(__name__)
 
 
 def _is_media_like(attributes) -> bool:
-    """Stickers, voice notes, round videos and GIFs: media the user never sees
-    a file name for. Telegram still attaches a ``DocumentAttributeFilename``
-    to some of them (e.g. ``sticker.webp``), so this decides by kind, not by
-    whether a filename is present."""
+    """Stickers, voice notes, round videos and GIFs: media the user sees no
+    file name for in the chat, only once saved. Telegram still attaches a
+    ``DocumentAttributeFilename`` to some of them (e.g. ``sticker.webp``), so
+    this decides by kind, not by whether a filename is present."""
     return any(
         isinstance(a, (types.DocumentAttributeSticker, types.DocumentAttributeAnimated))
         or (isinstance(a, types.DocumentAttributeAudio) and a.voice)
@@ -41,8 +41,8 @@ class DocumentFilenameFilter(MessageFilter):
     an audio file's title gets the same treatment, its performer only loses
     the substrings.
     Only documents that carry a ``DocumentAttributeFilename`` are affected;
-    photos have none, and stickers, voice notes, round videos and GIFs pass
-    through even when Telegram gives them one.
+    photos have none. Voice notes, round videos and GIFs only lose the
+    substrings, one without them passes through; stickers always do.
 
     Place after `RestrictSavingContentBypassFilter`: for a `noforwards` source
     that filter already re-uploads the file, so this one only patches the
@@ -78,8 +78,13 @@ class DocumentFilenameFilter(MessageFilter):
 
         self._cache = ReuploadCache()
 
-    def _rename(self, name: str) -> str:
+    def _rename(self, name: str, media_like: bool = False) -> str:
         stem, ext = os.path.splitext(name)
+        if media_like:
+            if self._remove_regex is None or not self._remove_regex.search(stem):
+                return name
+            stem = self._remove_regex.sub("", stem).strip(" _-") or self._suffix
+            return f"{stem}{ext}"
         return f"{self._rename_stem(stem)}{ext}"
 
     def _rename_stem(self, stem: str) -> str:
@@ -107,9 +112,10 @@ class DocumentFilenameFilter(MessageFilter):
     def _patched(self, attributes) -> list:
         """The attributes with the new file name and a clean audio title."""
         patched = []
+        media_like = _is_media_like(attributes)
         for a in attributes:
             if isinstance(a, types.DocumentAttributeFilename):
-                a = types.DocumentAttributeFilename(self._rename(a.file_name))
+                a = types.DocumentAttributeFilename(self._rename(a.file_name, media_like))
             elif isinstance(a, types.DocumentAttributeAudio):
                 performer = a.performer
                 if performer and self._remove_regex:
@@ -132,8 +138,6 @@ class DocumentFilenameFilter(MessageFilter):
         # Already re-uploaded upstream (e.g. RestrictSavingContentBypassFilter):
         # patch the filename attribute in place, no download.
         if isinstance(media, types.InputMediaUploadedDocument):
-            if _is_media_like(media.attributes):
-                return FilterResult(FilterAction.CONTINUE, message)
             media.attributes = self._patched(media.attributes)
             return FilterResult(FilterAction.CONTINUE, message)
 
@@ -144,10 +148,12 @@ class DocumentFilenameFilter(MessageFilter):
 
         doc = media.document
         old_name = filename_of(doc)
-        if old_name is None or _is_media_like(doc.attributes):
+        if old_name is None or any(
+            isinstance(a, types.DocumentAttributeSticker) for a in doc.attributes
+        ):
             return FilterResult(FilterAction.CONTINUE, message)
 
-        new_name = self._rename(old_name)
+        new_name = self._rename(old_name, _is_media_like(doc.attributes))
         if new_name == old_name:
             return FilterResult(FilterAction.CONTINUE, message)
 
