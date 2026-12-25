@@ -1,5 +1,28 @@
 import re
 from typing import List, Optional, Set, Tuple
+from urllib.parse import parse_qsl, urlencode
+
+
+def normalize_url(url: str) -> str:
+    """`url` in lower case without its scheme, every link form that opens a
+    Telegram chat as `t.me/<name>`."""
+    norm = re.sub(r"^https?://", "", url, flags=re.IGNORECASE).lower()
+    norm, sign, fragment = norm.partition("#")
+    # Every form below reaches the same chat as t.me/X — fold them into
+    # one so a t.me/… entry covers all.
+    if norm.startswith("tg://resolve?"):
+        query = parse_qsl(norm[len("tg://resolve?"):])
+        domain = next((v for k, v in query if k == "domain"), "")
+        rest = [(k, v) for k, v in query if k != "domain"]
+        norm = f"t.me/{domain}" + (f"?{urlencode(rest)}" if rest else "")
+    norm = re.sub(
+        r"^(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)(?=[/?]|$)", "t.me", norm
+    )
+    norm = re.sub(r"^([a-z0-9_]+)\.t\.me(?=[/?]|$)", r"t.me/\1", norm)  # <name>.t.me
+    norm = re.sub(r"^t\.me/s/(?=[^/?])", "t.me/", norm)  # public channel web preview
+    if not re.match(r"t\.me(?:[/?]|$)", norm):
+        norm += sign + fragment  # a site's page may be there; it never changes the target chat
+    return norm.rstrip("/")
 
 
 class UrlMatcher:
@@ -38,14 +61,15 @@ class UrlMatcher:
 
         Args:
             blacklist (set, optional):
-                URLs that will be matched. Defaults to set().
+                URLs that will be matched, with everything under them
+                (t.me/name: its posts too). Defaults to set().
 
             whitelist (set, optional):
                 URLs that will be NOT matched.
                 Will be applied after the `blacklist`. Defaults to set().
         """
-        self._blacklist = {v.lower() for v in blacklist or set()}
-        self._whitelist = {v.lower() for v in whitelist or set()}
+        self._blacklist = {normalize_url(v) for v in blacklist or set()}
+        self._whitelist = {normalize_url(v) for v in whitelist or set()}
 
     def search(self, text: str) -> List[Tuple[int, int]]:
         """Search for matched URLs within text
@@ -74,7 +98,7 @@ class UrlMatcher:
         if url is None:
             return False
 
-        host, path = self._get_url_components(url)
+        host, path = self._get_url_components(normalize_url(url))
 
         if not host:
             return False
@@ -92,6 +116,8 @@ class UrlMatcher:
             self._blacklist
             and host not in self._blacklist
             and full_url not in self._blacklist
+            # an entry covers what is under it: a channel's posts
+            and not any(full_url.startswith(f"{b}/") for b in self._blacklist)
         ):
             return False
 
@@ -112,8 +138,7 @@ class UrlMatcher:
 
     def _get_url_components(self, url: str) -> Tuple[Optional[str], Optional[str]]:
         """Get host and path from [url]"""
-        scheme_pos = url.find("://")
-        if scheme_pos == -1:
+        if not re.match(r"[A-Za-z][A-Za-z0-9+.-]*://", url):  # not one inside, a redirect's target
             # prepend default http scheme
             url = f"http://{url}"
 

@@ -59,3 +59,18 @@ def test_default_matchers_are_independent():
     b = UrlMatcher()
     a._blacklist.add("t.me")
     assert b._blacklist == set()
+
+
+def test_a_url_with_another_inside():
+    """A redirect, a tracking link: its own address is the one checked."""
+    m = UrlMatcher(blacklist={"site.io", "t.me/bad"})
+    for url in ("site.io/?u=https://x.io", "site.io/r/https://x.io", "site.io/#https://x.io", "t.me/bad?u=https://x.io"):
+        assert m.match(url) and m.match(f"https://{url}") and UrlMatcher().match(url), url
+    assert not m.match("https://ok.io/?u=https://site.io")
+
+
+def test_a_web_preview_entry_without_a_name_isnt_all_of_telegram():
+    for entry in ("t.me/s/", "https://t.me/s", "telegram.me/s/"):
+        assert not UrlMatcher(blacklist={entry}).match("https://t.me/any")
+        assert UrlMatcher(whitelist={entry}).match("https://t.me/any")
+    assert UrlMatcher(blacklist={"t.me/s/bad"}).match("https://t.me/bad/5")

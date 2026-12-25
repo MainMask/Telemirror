@@ -57,6 +57,7 @@ ASK = {
 }
 KEYWORD_HINT = ("\n\nСлова ищутся целиком, без учёта регистра; <code>@имена</code> и <code>#теги</code> пишите "
                 "как есть.\n<i>Для опытных: шаблон поиска (регулярное выражение) — <code>r'шаблон'</code>.</i>")
+WORD_ARGS = ("keywords", "hidden_link_rules")  # by words or r'...' patterns
 PATTERN = "🔣"  # a keyword written as r'...' — a regex, not a word
 PATTERN_NOTE = f"{PATTERN} — шаблон поиска (регулярное выражение, для опытных); остальное — обычные слова."
 
@@ -70,6 +71,10 @@ def _keyword(item: str) -> str:
     """A keywords value for people: a set's word, or a map's «word => replacement»."""
     word, sep, rest = item.partition(" => ")
     return _pattern(word) + (f" => {rest}" if sep else "")
+HIDDEN_LINK_ASK = ("пришлите пары, каждую с новой строки: слово и ссылка, на которую вести, например "
+                   "<code>поддержка =&gt; https://t.me/имя</code>.\n\nСлово ищется в тексте ссылки и перед ней "
+                   "в той же строке, до предыдущей такой ссылки; сработает первая подошедшая пара. "
+                   "Без ссылки (<code>слово =&gt;</code>) — ссылка убирается." + KEYWORD_HINT)
 FORMAT_HINT = ("\n\nВ подписи обязательно должно быть <code>{message_text}</code> — сюда встанет текст поста. "
                "Можно добавить <code>{channel_name}</code> (название источника), <code>{message_link}</code> "
                "(ссылка на пост), <code>{sender_title}</code> и <code>{sender_username}</code> (автор).")
@@ -82,7 +87,7 @@ def label(key: str) -> str:
 def _item_html(item: str, kind: str, int_keys: bool, names: dict, key: str = "") -> str:
     """A list value for the card: a channel by its name (ids, an id-keyed map),
     a keyword without its r'...' notation."""
-    if key == "keywords":
+    if key in WORD_ARGS:
         word, sep, rest = item.partition(" => ")
         shown = (f"{PATTERN} <code>{esc(word[2:-1])}</code>" if _pattern(word) != word else esc(word))
         return shown + (f" =&gt; {esc(rest)}" if sep else "")
@@ -96,7 +101,7 @@ def _item_html(item: str, kind: str, int_keys: bool, names: dict, key: str = "")
 
 def _item_plain(item: str, kind: str, int_keys: bool, names: dict, key: str = "") -> str:
     """The same for a button (no HTML)."""
-    if key == "keywords":
+    if key in WORD_ARGS:
         return texts.cut(_keyword(item), 40)
     if kind == "ids":
         return texts.chat_plain(item, names, 40)
@@ -112,7 +117,7 @@ def _arg_text(a: Any, names: dict) -> str:
         return ", ".join(texts.chat_plain(v, names) for v in a.value or [])
     if isinstance(a.value, bool):
         return texts.on_off(a.value)
-    if a.key == "keywords" and a.value:
+    if a.key in WORD_ARGS and a.value:
         value = a.value
         items = [f"{k} => {v}" for k, v in value.items()] if isinstance(value, dict) else sorted(map(str, value))
         return _short([_keyword(v) for v in items])
@@ -139,6 +144,10 @@ def _ask_text(entry: Any, key: str, kind: str) -> str:
         text += KEYWORD_HINT
     if key == "format":
         text += FORMAT_HINT
+    if key == "hidden_link":
+        text = "пришлите ссылку целиком, например <code>https://t.me/имя</code>.\n\n<code>-</code> — убирать ссылку."
+    if key == "hidden_link_rules":
+        text = HIDDEN_LINK_ASK
     if configedit.int_keys(entry, key):
         text = "пришлите пары, каждую с новой строки: <code>-1001234567890 =&gt; Имя канала</code>."
     return text
@@ -353,7 +362,7 @@ async def show_filter(message: Message, edit: bool, project: Project, c: FltCB, 
         lines.append(f"\n<b>{esc(label(key))}</b> — {len(items)} шт.:\n"
                      + ("\n".join(f"{n + 1}. {_item_html(item, kind, int_keys, names, key)}" for n, item in shown)
                         or "— пусто"))
-        if key == "keywords" and any(_keyword(item) != item for item in items):
+        if key in WORD_ARGS and any(_keyword(item) != item for item in items):
             lines.append(f"<i>{PATTERN_NOTE}</i>")
         if len(lists) > 1:
             rows.append([button(("• " if n == k else "") + label(args[n].key), FltCB(a="v", k=n, **base))

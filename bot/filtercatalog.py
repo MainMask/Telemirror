@@ -16,7 +16,9 @@ FILTER_ARGS: dict[str, tuple] = {
     "SkipUrlFilter": (("skip_mention", "bool", True),),
     "SkipAllFilter": (),
     "UrlMessageFilter": (("blacklist", "set", None), ("whitelist", "set", None), ("placeholder", "text", "***"),
-                         ("filter_mention", "bool", False), ("filter_by_id_mention", "bool", False)),
+                         ("filter_mention", "bool", False), ("filter_by_id_mention", "bool", False),
+                         ("hidden_link", "text", None), ("hidden_link_rules", "map", None),
+                         ("hidden_link_max", "number", 0)),
     "KeywordReplaceFilter": (("keywords", "map", None),),
     "StripFooterFilter": (("max_lines", "number", 3),),
     "ForwardFormatFilter": (("format", "text", None),),
@@ -75,7 +77,8 @@ ABOUT = {
     "SkipWithUrlFilter": "не копировать посты со ссылками на эти каналы или сайты",
     "SkipUrlFilter": "не копировать посты, в которых есть любая ссылка",
     "SkipAllFilter": "временно не копировать ничего — например, пока настраиваете",
-    "UrlMessageFilter": "заменять ссылки в тексте на «***» (только в режиме «копия»)",
+    "UrlMessageFilter": "заменять ссылки в тексте на «***», а спрятанные под словом — убирать или вести на свои "
+                        "(только в режиме «копия»)",
     "KeywordReplaceFilter": "заменять одни слова на другие (только в режиме «копия»)",
     "StripFooterFilter": "срезать в конце поста строки со ссылками и @упоминаниями — «Подпишись на @канал» "
                          "(только в режиме «копия»)",
@@ -103,6 +106,8 @@ def display_name(name: str) -> str:
 ARG_LABELS = {
     "keywords": "слова", "blacklist": "запрещённые ссылки", "whitelist": "разрешённые ссылки",
     "placeholder": "чем заменять", "filter_mention": "убирать @упоминания",
+    "hidden_link": "ссылку под словом вести на", "hidden_link_rules": "ссылку под словом вести по словам",
+    "hidden_link_max": "ссылок под словами в посте, не больше (0 — сколько угодно)",
     "filter_by_id_mention": "убирать упоминания людей без @имени", "skip_mention": "и с @упоминаниями",
     "max_lines": "срезать строк со ссылками, не больше", "format": "вид подписи", "mapped": "имена каналов",
     "suffix": "добавлять к имени", "remove": "убирать из имени",

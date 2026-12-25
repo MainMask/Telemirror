@@ -556,6 +556,24 @@ def test_url_filter_in_the_blocks():
     assert post.rich_message.blocks[1].buttons == [good]
 
 
+def test_hidden_link_in_the_blocks():
+    def link(text, url="https://spam.io/c"):
+        return types.TextUrl(types.TextPlain(text), url, 0)
+
+    args = {"blacklist": {"spam.io"}, "hidden_link": "https://t.me/ours",
+            "hidden_link_rules": {"support": "https://t.me/help"}, "hidden_link_max": 2}
+    bad = types.PageButton(types.TextPlain("Спам"), types.InlineButtonTypeUrl("https://spam.io/x"))
+    post, text = _filtered(
+        UrlMessageFilter(**args),
+        _para(link("chat"), types.TextPlain(" "), link("support"), link("."), link("site", "https://ok.io")),
+        types.PageBlockButtonRow(buttons=[bad]),
+    )
+    assert text.split("\n")[0] == "chat support.site"
+    assert urls_of(post.rich_message.blocks) == ["https://t.me/ours", "https://t.me/help", "https://ok.io"]
+    post, _ = _filtered(UrlMessageFilter(**args), _para(link("a"), link("b"), link("c")))
+    assert urls_of(post.rich_message.blocks) == []
+
+
 def test_forward_format_around_the_blocks():
     post, text = _filtered(
         ForwardFormatFilter("**Из канала**\n{message_text}\n\n[Источник](https://t.me/src)"),

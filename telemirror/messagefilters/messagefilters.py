@@ -1,13 +1,12 @@
 import copy
 import re
 from typing import Optional, Set, Tuple, Type, Union
-from urllib.parse import parse_qsl, urlencode
 
 from telethon import events, types, utils
 
 from ..hints import EventAlbumMessage, EventEntity, EventLike, EventMessage
 from ..misc.lrucache import LRUCache
-from ..misc.urlmatcher import UrlMatcher
+from ..misc.urlmatcher import UrlMatcher, normalize_url
 from ..richmessage import cut_blocks, flatten, flatten_text, links_of, map_texts, media_ids, paragraphs, text_of, walk
 from ..mixins import (
     ChannelName,
@@ -112,7 +111,7 @@ class UrlMessageFilter(UpdateEntitiesParams, MessageFilter):
             URLs and mentions placeholder. Defaults to '***'.
 
         blacklist (`Set[str]`, optional):
-            URLs blacklist -- remove only these URLs.
+            URLs blacklist -- remove only these URLs (a channel's: its posts' too).
             Defaults to empty set (removes all URLs).
 
         whitelist (`Set[str]`, optional):
@@ -126,6 +125,20 @@ class UrlMessageFilter(UpdateEntitiesParams, MessageFilter):
         filter_by_id_mention (`bool`, optional):
             Filter all mentions without nicknames (by user id).
             Defaults to False.
+
+        hidden_link (`str`, optional):
+            Where a filtered URL hidden under a word leads instead.
+            Defaults to None (the link is removed, the word stays).
+
+        hidden_link_rules (`dict[str, str]`, optional):
+            The same by words, `keyword -> URL` (an empty one: removed), before
+            `hidden_link`; the first match wins. Searched in the word and what
+            stands before it in its line, up to another such link (a rich
+            post's: in the word alone).
+
+        hidden_link_max (`int`, optional):
+            A post with more of such links (a table of contents) has them
+            removed. Defaults to 0 (no limit).
     """
 
     mutates_content = True
@@ -137,6 +150,9 @@ class UrlMessageFilter(UpdateEntitiesParams, MessageFilter):
         whitelist: Optional[Set[str]] = None,
         filter_mention: Union[bool, Set[str]] = False,
         filter_by_id_mention: bool = False,
+        hidden_link: Optional[str] = None,
+        hidden_link_rules: Optional[dict[str, str]] = None,
+        hidden_link_max: int = 0,
     ) -> None:
         self._placeholder = utils.add_surrogate(placeholder)
         self._placeholder_len = len(self._placeholder)
@@ -152,6 +168,53 @@ class UrlMessageFilter(UpdateEntitiesParams, MessageFilter):
 
         self._filter_by_id_mention = filter_by_id_mention
 
+        for url in (hidden_link, *(v or None for v in (hidden_link_rules or {}).values())):
+            if url is not None and not re.fullmatch(r"(?:https?|tg)://\S+", url):
+                raise ValueError(f"hidden_link must be a link (https://…), got {url!r}")
+        self._hidden_link = hidden_link
+        self._hidden_link_rules = [(_compile_keyword(k), v) for k, v in (hidden_link_rules or {}).items()]
+        self._hidden_link_max = hidden_link_max
+
+    def _is_hidden_link(self, word: str, url: str) -> bool:
+        """A filtered URL under a word, not under a sign, nothing or a mention
+        the placeholder replaces."""
+        if self._mention_blacklist is not None and self._match_mention(word):
+            return False
+        return any(ch.isalnum() for ch in word) and self._url_matcher.match(url)
+
+    def _hidden_link_for(self, line: str) -> Optional[str]:
+        """Where the hidden link that ends `line` leads now (None: it's removed)."""
+        for pattern, url in self._hidden_link_rules:
+            if pattern.search(line):
+                return url or None
+        return self._hidden_link
+
+    def _hidden_targets(self, text: str, entities: list[types.TypeMessageEntity]) -> dict[int, str]:
+        """`id` of a hidden link's entity -> where it leads now (none: it's removed).
+        `text` with surrogates. Touching entities of one URL are one link: Telegram
+        cuts it where a part of its words has another style."""
+        links: list[tuple[int, list[types.MessageEntityTextUrl]]] = []  # (end, its entities)
+        for e in entities:
+            if not isinstance(e, types.MessageEntityTextUrl):
+                continue
+            pieces = links.pop()[1] if links and links[-1][0] == e.offset and links[-1][1][0].url == e.url else []
+            links.append((e.offset + e.length, [*pieces, e]))
+        links = [
+            (end, pieces) for end, pieces in links
+            if self._is_hidden_link(utils.del_surrogate(text[pieces[0].offset : end]), pieces[0].url)
+        ]
+        if self._hidden_link_max and len(links) > self._hidden_link_max:
+            return {}
+        targets = {}
+        before = 0  # the end of the link before: its word isn't the next one's
+        for end, pieces in links:
+            start = pieces[0].offset
+            line = text[before:start].rpartition("\n")[2] + text[start:end]
+            if url := self._hidden_link_for(utils.del_surrogate(line)):
+                targets.update((id(e), url) for e in pieces)
+            before = end
+        return targets
+
     async def _process_message(
         self, message: EventMessage, event_type: Type[EventLike]
     ) -> FilterResult[EventMessage]:
@@ -159,6 +222,7 @@ class UrlMessageFilter(UpdateEntitiesParams, MessageFilter):
             self._process_rich(message.rich_message)
         filtered_text = utils.add_surrogate(message.message or "")
         filtered_entities = list[types.TypeMessageEntity]()
+        targets = self._hidden_targets(filtered_text, message.entities or [])
 
         for entity in message.entities or []:
             drop_entity = False
@@ -191,7 +255,10 @@ class UrlMessageFilter(UpdateEntitiesParams, MessageFilter):
                 isinstance(entity, types.MessageEntityTextUrl)
                 and self._url_matcher.match(entity.url)
             ):
-                drop_entity = True
+                if id(entity) in targets:
+                    entity.url = targets[id(entity)]
+                else:
+                    drop_entity = True
 
             if update_pos is True:
                 self.update_entities_params(
@@ -231,17 +298,22 @@ class UrlMessageFilter(UpdateEntitiesParams, MessageFilter):
         ):
             message.media = None
 
-        message.entities = filtered_entities
+        # a link whose word was a filtered URL, with an empty placeholder: nothing left of it
+        message.entities = [e for e in filtered_entities if e.length > 0]
         message.message = utils.del_surrogate(filtered_text)
 
         return FilterResult(FilterAction.CONTINUE, message)
 
     def _process_rich(self, rich: types.RichMessage) -> None:
         """`rich`'s blocks as a text's entities above: a link or a mention by
-        the placeholder, a link of a text (a button's too) dropped, its text
-        kept; a URL in a plain text by the placeholder. A button row's
+        the placeholder, a link of a text (a button's too) dropped or led to
+        ours (not a button's), its text kept; a URL in a plain text by the placeholder. A button row's
         button of such a link is left out."""
         placeholder = utils.del_surrogate(self._placeholder)
+        hidden = sum(
+            isinstance(n, types.TextUrl) and self._is_hidden_link(flatten_text(n)[0], n.url) for n in walk(rich.blocks)
+        )
+        contents = self._hidden_link_max and hidden > self._hidden_link_max
 
         def change(text):
             plain = flatten_text(text)[0]
@@ -252,6 +324,9 @@ class UrlMessageFilter(UpdateEntitiesParams, MessageFilter):
                     and self._match_mention(plain))
             ):
                 return types.TextPlain(placeholder)
+            if isinstance(text, types.TextUrl) and not contents and self._is_hidden_link(plain, text.url):
+                url = self._hidden_link_for(plain)
+                return types.TextUrl(text.text, url, 0) if url else text.text
             if (
                 (self._filter_by_id_mention and isinstance(text, types.TextMentionName))
                 or (isinstance(text, types.TextUrl) and self._url_matcher.match(text.url))
@@ -876,26 +951,8 @@ class SkipWithUrlFilter(MessageFilter):
         blacklist (Set[str]): URL prefixes to block.
     """
 
-    @staticmethod
-    def _normalize(url: str) -> str:
-        norm = re.sub(r"^https?://", "", url, flags=re.IGNORECASE).lower()
-        norm = norm.split("#", 1)[0]  # a fragment never changes the target chat
-        # Every form below reaches the same chat as t.me/X — fold them into
-        # one so a t.me/… entry covers all.
-        if norm.startswith("tg://resolve?"):
-            query = parse_qsl(norm[len("tg://resolve?"):])
-            domain = next((v for k, v in query if k == "domain"), "")
-            rest = [(k, v) for k, v in query if k != "domain"]
-            norm = f"t.me/{domain}" + (f"?{urlencode(rest)}" if rest else "")
-        norm = re.sub(
-            r"^(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)(?=[/?]|$)", "t.me", norm
-        )
-        norm = re.sub(r"^([a-z0-9_]+)\.t\.me(?=[/?]|$)", r"t.me/\1", norm)  # <name>.t.me
-        norm = re.sub(r"^t\.me/s/", "t.me/", norm)  # public channel web preview
-        return norm.rstrip("/")
-
     def __init__(self, blacklist: Set[str]) -> None:
-        self._blacklist = {self._normalize(u) for u in blacklist}
+        self._blacklist = {normalize_url(u) for u in blacklist}
         # Extract usernames only from direct t.me/<username> entries (no sub-path)
         self._usernames = {
             b[len("t.me/"):]
@@ -904,9 +961,9 @@ class SkipWithUrlFilter(MessageFilter):
         }
 
     def _matches(self, url: str) -> bool:
-        norm = self._normalize(url)
+        norm = normalize_url(url)
         return any(
-            norm == b or norm.startswith((f"{b}/", f"{b}?"))
+            norm == b or norm.startswith((f"{b}/", f"{b}?", f"{b}#"))
             for b in self._blacklist
         )
 

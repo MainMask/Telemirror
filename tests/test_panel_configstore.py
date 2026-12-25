@@ -338,7 +338,7 @@ def test_filter_items_add_remove_keep_types(tmp_path):
     data = cs.load(project).data
     entries = ce.filters_of(data, -1)
     lists = [[a.key for a in ce.filter_args(e) if a.kind in fc.LIST_KINDS] for e in entries]
-    assert lists == [["keywords"], ["blacklist", "whitelist"], []]
+    assert lists == [["keywords"], ["blacklist", "whitelist", "hidden_link_rules"], []]
     assert ce.filter_items(entries[0], "keywords") == ["123", "stop"]
     fp0, fp1 = ce.fingerprint(entries[0]), ce.fingerprint(entries[1])
 
@@ -530,6 +530,44 @@ def test_mention_names_replace_the_bool_and_back(tmp_path):
         run(_store().update(project, lambda d: ce.add_filter_items(
             d, -1, 1, ce.fingerprint(ce.filters_of(d, -1)[1]), "filter_by_id_mention", ["@a"])))
     assert e.value.code == "bad_filter"
+
+
+def test_hidden_link_is_set_from_the_panel(tmp_path):
+    project = _project(tmp_path, WITH_FILTERS)
+
+    def change(edit, *args):
+        fp = ce.fingerprint(ce.filters_of(cs.load(project).data, -1)[1])  # UrlMessageFilter
+        run(_store().update(project, lambda d: edit(d, -1, 1, fp, *args)))
+
+    change(ce.set_filter_arg, "hidden_link", "https://t.me/ours")
+    change(ce.set_filter_arg, "hidden_link_max", 4)
+    change(ce.add_filter_items, "hidden_link_rules",
+           cp.parse_items("map", "поддержка => https://t.me/help\nr'крипто' =>"))
+    args = _loaded(project)["filters"][1]["UrlMessageFilter"]
+    assert args["hidden_link"] == "https://t.me/ours" and args["hidden_link_max"] == 4
+    assert list(args["hidden_link_rules"].items()) == [("поддержка", "https://t.me/help"), ("r'крипто'", "")]
+    change(ce.add_filter_items, "hidden_link_rules", cp.parse_items("map", "бот => https://t.me/bot"))
+    entry = ce.filters_of(cs.load(project).data, -1)[1]
+    rules = ["поддержка => https://t.me/help", "r'крипто' => ", "бот => https://t.me/bot"]
+    assert ce.filter_items(entry, "hidden_link_rules") == rules  # in the order they're tried
+    change(ce.remove_filter_item, "hidden_link_rules", 2)
+    assert list(_loaded(project)["filters"][1]["UrlMessageFilter"]["hidden_link_rules"]) == ["поддержка", "r'крипто'"]
+    fp = ce.fingerprint(ce.filters_of(cs.load(project).data, -1)[1])
+    with pytest.raises(cp.ConfigError) as e:  # the project's own check, before it's saved
+        run(_store(cs.validate).update(project, lambda d: ce.set_filter_arg(d, -1, 1, fp, "hidden_link", "@ours")))
+    assert e.value.code == "invalid" and "must be a link" in str(e.value.args)
+
+
+def test_an_old_remove_button_after_the_rules_changed_order_is_stale(tmp_path):
+    """The rules are numbered in the file's order: another order is another list."""
+    project = _project(tmp_path, "filters:\n  - UrlMessageFilter:\n      hidden_link_rules: {a: '', b: ''}\n"
+                                 "directions: []\n")
+    fp = ce.fingerprint(ce.filters_of(cs.load(project).data, -1)[0])
+    text = project.config_path.read_text(encoding="utf-8")
+    project.config_path.write_text(text.replace("a: '', b: ''", "b: '', a: ''"), encoding="utf-8")
+    with pytest.raises(cp.ConfigError) as e:
+        run(_store().update(project, lambda d: ce.remove_filter_item(d, -1, 0, fp, "hidden_link_rules", 0)))
+    assert e.value.code == "stale"
 
 
 def test_item_parsers():

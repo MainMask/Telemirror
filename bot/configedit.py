@@ -45,8 +45,9 @@ def _plain(value: Any) -> Any:
 
 def fingerprint(direction: Any) -> str:
     """8-hex crc32 of a direction — callback data carries it so an action never
-    lands on a different direction after the list shifted under a manual edit."""
-    blob = json.dumps(_plain(direction), sort_keys=True, ensure_ascii=False)
+    lands on a different direction after the list shifted under a manual edit.
+    A mapping's order counts: the panel numbers its items in it."""
+    blob = json.dumps(_plain(direction), ensure_ascii=False)
     return f"{zlib.crc32(blob.encode('utf-8')):08x}"
 
 
@@ -363,11 +364,11 @@ def bool_or_set(entry: Any, key: str) -> bool:
 
 
 def filter_items(entry: Any, key: str) -> list[str]:
-    """The arg's values as sorted strings (the order the panel numbers them in);
-    a mapping's as ``key => value``."""
+    """The arg's values as strings, in the order the panel numbers them in: sorted,
+    a mapping's (``key => value``) as in the file — its rules apply in that order."""
     value = _args_of(entry).get(key)
     if isinstance(value, dict):
-        return sorted(f"{k} => {v}" for k, v in value.items())
+        return [f"{k} => {v}" for k, v in value.items()]
     return sorted(str(v) for v in (value or []))
 
 

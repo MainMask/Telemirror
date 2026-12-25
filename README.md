@@ -79,6 +79,7 @@ directions:
 ```
 
 - Filter arguments are the filter's constructor arguments in YAML.
+- `UrlMessageFilter` removes a filtered link hidden under a word, the word stays. `hidden_link: "https://t.me/ours"` leads it there instead; `hidden_link_rules: {"support": "https://t.me/help", "r'crypto'": ""}` — by the word and what stands before it in its line (the first match wins, an empty link: removed); `hidden_link_max: N` — a post with more of them (a table of contents) has them removed. In the panel: the filter's card.
 - `mode: forward` sends the original as is, so only skip/allow filters work with it; a filter that changes text or media requires `mode: copy`.
 - The config is strict: an unknown key or a value of the wrong type (`"false"` in quotes, a list written as a string) is an error.
 
