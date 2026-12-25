@@ -99,6 +99,14 @@ def test_a_restart_resets_the_start_limit_and_goes_on_when_it_cant(demo):
     assert calls == ["reset-failed", "restart"]
 
 
+@pytest.mark.parametrize("verb", ["start", "enable"])
+def test_a_start_resets_the_start_limit_too(demo, verb):
+    """A unit that gave up refuses a start («repeated too quickly») for up to an hour."""
+    rec = _Recorder()
+    run(getattr(Systemd(runner=rec), verb)(demo.live_unit))
+    assert [c[2] for c in rec.calls] == ["reset-failed", "start"]
+
+
 def test_a_refused_reset_is_said_and_the_restart_goes_on(demo, caplog):
     """polkit's rule not reinstalled (deploy/bootstrap.sh): the restarts count
     again — said in the panel's journal, not silently."""
@@ -157,7 +165,8 @@ def test_enable_and_disable_keep_the_boot_list(demo):
     sysd = Systemd(runner=rec)
     run(sysd.enable(demo.live_unit))
     run(sysd.enable("telemirror-health.timer"))
-    assert rec.calls == [["systemctl", "--no-block", "start", demo.live_unit],
+    assert rec.calls == [["systemctl", "--no-block", "reset-failed", demo.live_unit],
+                         ["systemctl", "--no-block", "start", demo.live_unit],
                          ["systemctl", "--no-block", "start", "telemirror-health.timer"]]
     assert projects.autostart_path().read_text() == f"telemirror-health.timer\n{demo.live_unit}\n"
     run(sysd.disable(demo.live_unit))

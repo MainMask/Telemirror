@@ -36,6 +36,8 @@ ExecStart=/opt/telemirror/.venv/bin/python -u -m telemirror.past
 SuccessExitStatus=143
 # Survives a network drop (the replay resumes from its checkpoint).
 Restart=on-failure
+# OnFailure= only once systemd gives up, not at every crash it restarts after.
+RestartMode=direct
 RestartSec=60
 
 MemoryHigh=1100M

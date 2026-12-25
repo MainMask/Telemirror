@@ -26,6 +26,7 @@ from zoneinfo import ZoneInfo
 from decouple import config as _env
 
 from telemirror.misc.log_setup import setup_stdout_logger
+from telemirror.misc.systemctl import show
 from telemirror.notify import BotNotifier
 
 logger = logging.getLogger("telemirror.alert")
@@ -33,6 +34,17 @@ logger = logging.getLogger("telemirror.alert")
 _PROJECT_UNIT = re.compile(r"^telemirror(?P<kind>-past|-task)?@(?P<key>[^.]+)\.service$")
 # One-shot jobs (no Restart=): a failure is that run's, nothing gave up restarting
 TIMER_JOBS = ("telemirror-backup.service", "telemirror-restart.service")
+_IN_THE_BOT = "нажмите «📊 Статус и журнал» и запустите снова. Если опять остановится, причина в журнале."
+# What gave up restarting: (what it is and what it means, what to do)
+_GAVE_UP = {
+    "live": ("Зеркало остановилось после нескольких сбоев и само больше не запустится. "
+             "Новые посты не копируются.", _IN_THE_BOT),
+    "past": ("Перенос истории остановился после нескольких сбоев и сам больше не запустится. "
+             "Скопированное на месте, после запуска продолжит с того же места.", _IN_THE_BOT),
+    "bot": ("Бот управления остановился после нескольких сбоев и сам больше не запустится. "
+            "Зеркала и переносы работают без него.",
+            "на сервере выполните:\nsystemctl reset-failed telemirror-bot && systemctl start telemirror-bot"),
+}
 
 
 def journal_tail(unit: str, lines: int = 15) -> str:
@@ -55,8 +67,9 @@ def _failed_state_message(unit: str) -> str:
     elif unit in TIMER_JOBS:
         head = f"‼️ {unit} закончилась с ошибкой."
     else:
-        head = f"🔴 {unit} остановилась после сбоев и сама больше не запустится."
-    return f"{head}\n\nПоследние строки журнала:\n{journal_tail(unit)[-3000:]}"
+        what, todo = _GAVE_UP["bot" if match is None else "past" if match["kind"] else "live"]
+        head = f"🔴 {what}\n\nЧто делать: {todo}"
+    return f"{head}\n\nЖурнал {unit}, последние строки:\n{journal_tail(unit)[-3000:]}"
 
 
 def notifier_of(unit: str) -> Optional[BotNotifier]:
@@ -95,11 +108,23 @@ def send_alert(text: str, unit: str = "") -> Optional[bool]:
         return False
 
 
+def _still_failed(unit: str) -> bool:
+    """False when ``unit`` was started (or reset) since: an alert Telegram didn't
+    take at once would now be false. A state systemctl can't tell counts as failed."""
+    try:
+        return show(unit, "ActiveState").get("ActiveState") in (None, "", "failed")
+    except (subprocess.TimeoutExpired, OSError):
+        return True
+
+
 def main() -> None:
     setup_stdout_logger("telemirror", _env("LOG_LEVEL", default="INFO").upper())
     if len(sys.argv) != 2:
         sys.exit("usage: python -m telemirror.alert <unit>")
     unit = sys.argv[1]
+    if not _still_failed(unit):
+        logger.info("%s is no longer failed — nothing to alert about", unit)
+        sys.exit(0)
     sys.exit(1 if send_alert(_failed_state_message(unit), unit) is False else 0)
 
 

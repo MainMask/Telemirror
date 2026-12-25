@@ -29,6 +29,18 @@ def test_failed_state_message_has_unit_and_journal(monkeypatch):
     assert "больше не запустится" in msg
 
 
+@pytest.mark.parametrize("unit, says", [
+    ("telemirror@live.service", ("Зеркало", "Новые посты не копируются", "«📊 Статус и журнал»")),
+    ("telemirror-past@live.service", ("Перенос истории", "с того же места", "«📊 Статус и журнал»")),
+    ("telemirror-bot.service", ("Бот управления", "systemctl reset-failed telemirror-bot")),
+])
+def test_a_unit_that_gave_up_is_named_plainly_with_what_to_do(monkeypatch, unit, says):
+    monkeypatch.setattr(alert, "journal_tail", lambda unit, lines=15: "trace")
+    msg = alert._failed_state_message(unit)
+    head, _, tail = msg.partition(f"Журнал {unit}")
+    assert all(s in head for s in says) and "Что делать:" in head and "trace" in tail
+
+
 def test_a_failed_task_is_not_said_to_have_given_up_restarting(monkeypatch):
     """A maintenance task is one-shot (no Restart=): it just ended with an error."""
     monkeypatch.setattr(alert, "journal_tail", lambda unit, lines=15: "trace")
@@ -114,12 +126,33 @@ def test_a_projects_unit_is_signed_and_has_its_button(tmp_path, monkeypatch, _en
 
 @pytest.mark.parametrize("sent, code", [(False, 1), (True, 0), (None, 0)])
 def test_main_exits_nonzero_only_when_an_alert_was_not_delivered(monkeypatch, sent, code):
+    monkeypatch.setattr(alert, "show", lambda unit, *props: {"ActiveState": "failed"})
     monkeypatch.setattr(alert, "_failed_state_message", lambda unit: "boom")
     monkeypatch.setattr(alert, "send_alert", lambda text, unit: sent)
     monkeypatch.setattr(alert.sys, "argv", ["alert.py", "telemirror@live.service"])
     with pytest.raises(SystemExit) as exc_info:
         alert.main()
     assert exc_info.value.code == code
+
+
+@pytest.mark.parametrize("state, told", [
+    ("failed", True), ("active", False), ("activating", False), ("inactive", False), (None, True), (OSError, True)])
+def test_a_late_alert_is_dropped_once_the_unit_is_no_longer_failed(monkeypatch, state, told):
+    """Telegram was out, the admin has started the mirror meanwhile: «остановилось»
+    would be false. A state systemctl can't tell doesn't lose the alert."""
+    def show(unit, *props):
+        if state is OSError:
+            raise OSError("no systemctl")
+        return {"ActiveState": state} if state else {}
+
+    sent = []
+    monkeypatch.setattr(alert, "show", show)
+    monkeypatch.setattr(alert, "_failed_state_message", lambda unit: "boom")
+    monkeypatch.setattr(alert, "send_alert", lambda text, unit: sent.append(text) or True)
+    monkeypatch.setattr(alert.sys, "argv", ["alert.py", "telemirror@live.service"])
+    with pytest.raises(SystemExit) as exc_info:
+        alert.main()
+    assert exc_info.value.code == 0 and bool(sent) is told
 
 
 def test_main_needs_the_unit(monkeypatch):

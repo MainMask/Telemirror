@@ -52,3 +52,19 @@ def test_autostart_starts_live_mirrors_and_timers_only():
         assert not AUTOSTART_RE.match(project.past_unit) and not AUTOSTART_RE.match(project.task_unit)
     assert all(AUTOSTART_RE.match(timer) for timer in settings.TIMERS)
     assert not any(AUTOSTART_RE.match(unit) for unit in FOREIGN + ["telemirror@a.service; rm -rf /"])
+
+
+def test_a_unit_restarted_by_itself_isnt_reported_as_given_up():
+    """Without RestartMode=direct systemd fires OnFailure= at every crash, not at the last one."""
+    units = [p.read_text() for p in (REPO / "deploy/systemd").glob("*.service")]
+    restarted = [u for u in units if "\nRestart=" in u and "\nOnFailure=" in u]
+    assert len(restarted) == 3  # the mirror, the replay, the panel
+    assert all("\nRestartMode=direct\n" in u for u in restarted)
+
+
+def test_an_alert_not_delivered_is_sent_again():
+    """One alert per failure: Telegram being out at that minute mustn't lose it."""
+    unit = (REPO / "deploy/systemd/telemirror-alert@.service").read_text()
+    assert "\nRestart=on-failure\n" in unit and "\nRestartSec=60\n" in unit
+    # the retries of one alert mustn't use up the starts of the next failure's
+    assert "\nStartLimitIntervalSec=0\n" in unit

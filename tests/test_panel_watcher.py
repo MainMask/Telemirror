@@ -75,6 +75,26 @@ def test_mirror_failed_back_and_crash_cooldown(pair):
     assert len(w.step({(a, a.live_unit): _st("active", restarts=3)})) == 1
 
 
+def test_a_replay_restarted_after_a_crash_is_told(pair):
+    """A replay crashing every couple of hours never reaches ``failed`` nor the
+    health check's rate: without this it stands still for days unnoticed."""
+    a, _ = pair
+    now = [0.0]
+    w = Watcher(clock=lambda: now[0])
+    w.step({(a, a.past_unit): _st("active")})
+    assert _texts(w.step({(a, a.past_unit): _st("activating", restarts=1)})) == [
+        "⚠️ 🅰️ Альфа · копирование истории: упало и запущено снова автоматически (1 раз за всё время)."
+    ]
+    assert w.step({(a, a.past_unit): _st("active", restarts=1, invocation="two")}) == []
+    now[0] = 10_000
+    assert w.step({(a, a.past_unit): _st("failed", restarts=2)}) == []  # OnFailure= tells it
+    w.step({(a, a.past_unit): _st("active", restarts=2)})
+    # restarted and finished between two polls: the end is what's told
+    assert _texts(w.step({(a, a.past_unit): _st("inactive", restarts=3)})) == [
+        "✅ 🅰️ Альфа · копирование истории: закончилось успешно."
+    ]
+
+
 def test_systemctl_failure_keeps_baseline(pair):
     a, _ = pair
     w = Watcher()
@@ -147,7 +167,8 @@ def test_a_mirror_joins_another_mirror_on_its_session(pair):
     run(turns.start(Systemd(runner=fake), Runtime(), a, a.live_unit))
     assert ["systemctl", "--no-block", "stop", b.live_unit] not in fake.calls
     controls = [c[2:] for c in fake.calls if c[:2] == ["systemctl", "--no-block"]]
-    assert controls == [["start", a.live_unit], ["reset-failed", b.live_unit], ["restart", b.live_unit]]
+    assert controls == [["reset-failed", a.live_unit], ["start", a.live_unit],
+                        ["reset-failed", b.live_unit], ["restart", b.live_unit]]
     assert sorted(projects.autostart_units()) == sorted([a.live_unit, b.live_unit])
     assert turns.load() == []
 

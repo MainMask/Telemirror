@@ -25,9 +25,9 @@ not turned on there is only mirrored once it hosts the session itself.
 | `systemd/telemirror@.service` | a project's live mirror (`python -m telemirror.live`), 24/7 |
 | `systemd/telemirror-past@.service` | a project's history replay of its `past_mode:` directions (`python -m telemirror.past`) |
 | `systemd/telemirror-task@.service` | a project's maintenance run started by the panel (`python -m telemirror.tasks.<module>`) |
-| `systemd/telemirror-alert@.service` | `OnFailure=`: tells the panel's admins (through its bot) that a unit gave up |
+| `systemd/telemirror-alert@.service` | `OnFailure=`: tells the panel's admins (through its bot) that a unit gave up; not delivered — tried again (every 1–15 min) while the unit is still failed |
 | `systemd/telemirror-autostart.service` | on boot: starts the mirrors and timers turned on in the panel (`projects/autostart.list`) |
-| `systemd/telemirror-health.{timer,service}` | every 10 min: alerts if a mirror is flapping or stuck non-active |
+| `systemd/telemirror-health.{timer,service}` | every 10 min: alerts if a mirror, a replay or the panel is flapping or stuck non-active |
 | `systemd/telemirror-restart.{timer,service}` | a clean restart of the running mirrors once a day (04:00) |
 | `systemd/telemirror-report.{timer,service}` | Mondays 10:00: each project's weekly report to the panel's admins (`python -m telemirror.report`) |
 | `systemd/telemirror-backup.{timer,service}` | Sundays 05:00: the backup (database, sessions, projects) to the panel's admins (`python -m telemirror.backup`) |
@@ -129,7 +129,7 @@ Reads the project's config (`project.yml` → `config`). Resyncs against the
 | **Dead receive loop / hung RPC** | `Type=notify` + `WatchdogSec=600`: a watchdog task does an `updates.GetState` round-trip every 300s (tolerates 3 failures in a row, a FloodWait is fine); no response → `WATCHDOG=1` stops going out → systemd sends `SIGTERM` and restarts it |
 | Update dispatch itself is stuck (RPC still alive) | indistinguishable from a genuinely quiet feed → no auto-restart; after 2h with no update at all — a `warning` to the panel's admins |
 | Fast crash-loop (<~4 min/iteration) | 15 crashes in an hour → `failed` → `OnFailure=telemirror-alert@` to the admins, the service stays down until `systemctl reset-failed && systemctl start` |
-| Slow crash-loop / stuck non-`active` | `telemirror-health.timer` (10 min): alerts on ≥3 restarts in the interval, or stuck in a transitional state (not `active`/`inactive`/`failed`) twice in a row; `failed` itself is `OnFailure=`'s alert |
+| Slow crash-loop / stuck non-`active` | `telemirror-health.timer` (10 min): alerts on ≥3 restarts in the interval, on any in two intervals in a row (a lasting loop: once an hour), or stuck in a transitional state (not `active`/`inactive`/`failed`) twice in a row; the panel also tells of a mirror's or a replay's automatic restarts (rare ones too); `failed` itself is `OnFailure=`'s alert |
 | Session already in use by another process | the session lock refuses the start (`Session … is in use by …`) instead of splitting updates with it — stop the other one; mirrors of one session wait for it on their own |
 | Account ban / session revoked | falls into the crash-loop path above → alert; fix: a new sign-in in the bot (⚙️ Настройки → 👤 Аккаунты → 🔑 Войти по номеру), then the project's ⚙️ Настройки проекта → 👤 Аккаунт |
 | Slow memory leak | `telemirror-restart.timer` — a clean restart at 04:00 |

@@ -1,7 +1,7 @@
 """Push notifications to the admins: the panel polls systemd and reports state
 *transitions* of every project's units — a history replay / maintenance task
-finished, a live mirror crashed and was restarted, or came back from failed —
-and
+finished, a mirror or a replay crashed and was restarted, a mirror came back from
+failed — and
 brings back the mirrors paused for a shared session (``turns.due``). The first
 poll only records the baseline, so a panel restart doesn't replay old events.
 A unit entering ``failed`` isn't told here: ``OnFailure=`` (``telemirror.alert``)
@@ -52,15 +52,18 @@ class Watcher:
                 continue
             nav = NavCB(s="unit", p=project.key, i=unit_kind(project, unit))
             label = esc(unit_label(project, unit))
-            text = self._live(unit, label, prev, st) if unit == project.live_unit else self._task(label, prev, st)
+            text = self._back(label, prev, st) if unit == project.live_unit else self._task(label, prev, st)
+            text = text or self._crashed(unit, label, prev, st)
             if text:
                 out.append(Notice(text, nav))
         return out
 
-    def _live(self, unit: str, label: str, prev: UnitState, st: UnitState) -> Optional[str]:
-        if prev.active == "failed" and st.running:
-            return f"🟢 {label}: снова работает."
-        if st.restarts > prev.restarts:
+    @staticmethod
+    def _back(label: str, prev: UnitState, st: UnitState) -> Optional[str]:
+        return f"🟢 {label}: снова работает." if prev.active == "failed" and st.running else None
+
+    def _crashed(self, unit: str, label: str, prev: UnitState, st: UnitState) -> Optional[str]:
+        if st.restarts > prev.restarts and st.active != "failed":  # failed: OnFailure= has told it
             now, last = self._clock(), self._last_crash.get(unit)
             if last is None or now - last >= settings.NOTIFY_COOLDOWN_SEC:
                 self._last_crash[unit] = now

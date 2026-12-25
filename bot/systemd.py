@@ -169,7 +169,23 @@ class Systemd:
         if rc != 0:
             raise SystemdError(out.strip() or f"systemctl {verb} exited {rc}")
 
+    async def _reset_failed(self, unit: str) -> None:
+        """A unit that gave up (StartLimitBurst) refuses even the admin's start
+        for up to an hour, and the panel's restarts (a session's mirrors on every
+        change) count towards that limit like crashes do."""
+        if unit.endswith(".timer"):
+            return  # nothing to count (and polkit's rule doesn't let it)
+        try:
+            await self._control("reset-failed", unit)
+        except SystemdError as e:
+            # not loaded (stopped and gone since): no counter to reset. Anything
+            # else (polkit's rule not reinstalled: deploy/bootstrap.sh) said —
+            # the start goes on, counted.
+            if "not loaded" not in str(e):
+                logger.warning("panel: reset-failed %s failed, starting it all the same: %s", unit, e)
+
     async def start(self, unit: str) -> None:
+        await self._reset_failed(unit)
         await self._control("start", unit)
 
     async def stop(self, unit: str) -> None:
@@ -179,7 +195,7 @@ class Systemd:
         """Start now and on every boot (a mirror the admin turned on). Boot is
         ``projects.autostart_path()``, not ``systemctl enable`` (see there);
         listed only once its start is queued."""
-        await self._control("start", unit)
+        await self.start(unit)
         set_autostart(unit, True)
 
     async def disable(self, unit: str) -> None:
@@ -189,17 +205,7 @@ class Systemd:
         await self._control("stop", unit)
 
     async def restart(self, unit: str) -> None:
-        """Restarts count towards the unit's StartLimitBurst like crashes do: the
-        panel's (a session's mirrors restarted on every change) must not use it up
-        and leave them failed — the counter is reset first."""
-        try:
-            await self._control("reset-failed", unit)
-        except SystemdError as e:
-            # not loaded (stopped and gone since): no counter to reset. Anything
-            # else (polkit's rule not reinstalled: deploy/bootstrap.sh) said —
-            # the restart goes on, counted.
-            if "not loaded" not in str(e):
-                logger.warning("panel: reset-failed %s failed, restarting it all the same: %s", unit, e)
+        await self._reset_failed(unit)
         await self._control("restart", unit)
 
     async def journal(

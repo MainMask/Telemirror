@@ -1,9 +1,17 @@
 [Unit]
 Description=Telemirror — alert that %i entered failed state
 # Don't chain into another OnFailure cascade if the alert itself fails.
+# Not delivered (Telegram is out): again until it is, or until %i is no longer
+# failed (telemirror.alert checks). No limit: it would refuse the next failure's alert.
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
+Restart=on-failure
+RestartSec=60
+# The pauses grow to 15 min
+RestartSteps=5
+RestartMaxDelaySec=900
 User=telemirror
 Group=telemirror
 # journalctl -u of our own units (the cards' journal, the alert's tail)

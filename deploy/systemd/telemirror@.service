@@ -36,6 +36,8 @@ WorkingDirectory=/opt/telemirror
 Environment=TELEMIRROR_PROJECT=%i
 ExecStart=/opt/telemirror/.venv/bin/python -u -m telemirror.live
 Restart=always
+# OnFailure= only once systemd gives up, not at every crash it restarts after.
+RestartMode=direct
 RestartSec=10
 # Exponential backoff 10s → 120s; retries are unlimited within the burst
 # limit above. The account isn't hammered (at most ~1 attempt / 2 min), and
