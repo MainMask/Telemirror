@@ -25,9 +25,9 @@ class CdnRedirectError(Exception):
 
 
 def is_collapsed_server_error(e: BaseException) -> bool:
-    """Telethon's own retries of a server error spent: with
-    ``raise_last_call_error`` off, ``_call`` collapses them into
-    ``ValueError('Request was unsuccessful N time(s)')`` — transient, unlike a
+    """Telethon's own retries of a server error (or of a short flood) spent:
+    ``MirrorClient._call`` collapses them into
+    ``ValueError('Request was unsuccessful N time(s), …')`` — transient, unlike a
     bare ValueError (a real bug, or get_entity's "username not occupied")."""
     return isinstance(e, ValueError) and "unsuccessful" in str(e)
 
@@ -223,12 +223,21 @@ class MirrorClient(TelegramClient):
     main connection being alive — and the time of the last progress."""
 
     def __init__(self, *args, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
+        super().__init__(*args, raise_last_call_error=True, **kwargs)
         # monotonic: Telegram's last answer to a request of the work itself
         self.progress_at = time.monotonic()
 
     async def _call(self, sender, request, ordered=False, flood_sleep_threshold=None):
-        result = await super()._call(sender, request, ordered, flood_sleep_threshold)
+        try:
+            result = await super()._call(sender, request, ordered, flood_sleep_threshold)
+        except (*FLOOD_ERRORS, errors.SlowModeWaitError, errors.ServerError, errors.TimedOutError) as e:
+            threshold = self.flood_sleep_threshold if flood_sleep_threshold is None else flood_sleep_threshold
+            if isinstance(e, (*FLOOD_ERRORS, errors.SlowModeWaitError)) and e.seconds > threshold:
+                raise
+            # its retries spent: as with `raise_last_call_error` off, but with the reason
+            raise ValueError(
+                f"Request was unsuccessful {self._request_retries + 1} time(s), the last: {type(e).__name__}: {e}"
+            ) from e
         # `updates.*`: the watchdog's probe and telethon's own, they go on beside a hang
         if type(request).__module__ != functions.updates.__name__:
             self.progress_at = time.monotonic()

@@ -9,6 +9,7 @@ from time import monotonic
 
 import pytest
 from telethon import TelegramClient, errors, events
+from telethon.client import users
 from telethon.tl import functions, types
 
 from telemirror import past
@@ -16,7 +17,7 @@ from telemirror.messagefilters import DocumentFilenameFilter, RestrictSavingCont
 from telemirror.messagefilters.base import FilterAction
 from telemirror.messagefilters._media import CdnFileError, download_media_with_retry
 from telemirror.misc import telegram_client
-from telemirror.misc.telegram_client import CdnRedirectError, build_telegram_client
+from telemirror.misc.telegram_client import CdnRedirectError, build_telegram_client, is_collapsed_server_error
 from tests.conftest import make_message, run
 
 LOG = logging.getLogger("test.cdn")
@@ -101,6 +102,53 @@ def test_waiting_for_another_data_centers_turn_isnt_its_silence(senders, monkeyp
 
     run(go())
     assert [s.closed for s in senders.made] == [False, False]
+
+
+class _Refusing:
+    """A connection on which Telegram answers every request with ``error``."""
+
+    def __init__(self, error):
+        self.error, self.asked = error, 0
+
+    def send(self, request, ordered=False):
+        self.asked += 1
+        answer = asyncio.get_running_loop().create_future()
+        answer.set_exception(self.error)
+        return answer
+
+
+@pytest.mark.parametrize("error, name", [
+    (errors.FloodWaitError(request=None, capture=7), "FloodWaitError"),
+    (errors.SlowModeWaitError(request=None, capture=7), "SlowModeWaitError"),
+    (errors.RpcCallFailError(request=None), "RpcCallFailError"),
+    (errors.TimedOutError(request=None, message="Timeout"), "TimedOutError"),
+])
+def test_a_request_given_up_on_says_what_telegram_answered(monkeypatch, error, name):
+    """Still the ValueError the retries know, no longer without the reason."""
+    async def no_wait(_):
+        pass
+
+    async def go():
+        client, sender = _client(), _Refusing(error)
+        monkeypatch.setattr(users.asyncio, "sleep", no_wait)
+        with pytest.raises(ValueError) as e:
+            await client._call(sender, functions.help.GetConfigRequest())
+        return e.value, sender.asked
+
+    raised, asked = run(go())
+    assert is_collapsed_server_error(raised) and name in str(raised)
+    assert asked == 6
+
+
+@pytest.mark.parametrize("error", [
+    errors.FloodWaitError(request=None, capture=301), errors.SlowModeWaitError(request=None, capture=301),
+    errors.FileReferenceExpiredError(request=None)])
+def test_a_long_flood_and_other_errors_are_raised_as_they_are(error):
+    async def go():
+        await _client()._call(_Refusing(error), functions.help.GetConfigRequest())
+
+    with pytest.raises(type(error)):
+        run(go())
 
 
 def test_only_answers_to_the_works_requests_are_progress(monkeypatch):

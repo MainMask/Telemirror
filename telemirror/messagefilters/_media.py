@@ -169,8 +169,8 @@ async def download_media_with_retry(message: EventMessage, **kwargs):
     retries over transient Telegram file-serving errors.
 
     A Telegram DC hiccup makes ``GetFileRequest`` time out; Telethon's own ``_call``
-    retries its server errors ~6× over ~12s and, with ``raise_last_call_error``
-    off, collapses them into ``ValueError('Request was unsuccessful N time(s)')`` —
+    retries its server errors ~6× over ~12s and, with ``MirrorClient``,
+    collapses them into ``ValueError('Request was unsuccessful N time(s), …')`` —
     the only ValueError worth a slow retry (``is_collapsed_server_error``), a bare
     one is a real bug. FloodWaitError is a deliberate omission: it must reach past_mode's retry
     wrapper. When the retries are spent the failure is re-raised as

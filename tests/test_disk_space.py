@@ -237,6 +237,7 @@ def test_the_pause_is_told_once_an_hour(replay):
     (VideoCutError("codec", message_id=77), 1, "разрезать его на части не удалось"),
     (CdnFileError("cdn", message_id=77), 1, "CDN"),
     (MediaDownloadError("timeout", message_id=77), 6, "Telegram так и не отдал"),
+    (MediaDownloadError("wait 7 seconds", message_id=77), 6, "Причина: wait 7 seconds"),
 ])
 def test_a_skipped_post_is_told_with_its_own_reason(replay, error, tries, reason):
     notices, checkpoint = replay([error] * tries)

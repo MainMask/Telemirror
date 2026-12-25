@@ -578,7 +578,8 @@ async def _notify_skipped(source_id: int, message_id: int, unit: str, logger: lo
     elif isinstance(error, CdnFileError):
         reason = "его файл лежит на CDN-сервере Telegram, откуда его не скачать. Перешлите его вручную."
     else:
-        reason = "Telegram так и не отдал или не принял его файл. Перешлите его вручную, когда Telegram починится."
+        reason = ("Telegram так и не отдал или не принял его файл. Перешлите его вручную, когда Telegram починится."
+                  + (f"\n\nПричина: {error}" if error else ""))
     if not await notifier.send(f"⚠️ Копирование истории пропустило пост {link}: {reason}"):
         logger.warning("could not tell the admins about the skipped post")
 
