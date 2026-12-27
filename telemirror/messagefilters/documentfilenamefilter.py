@@ -139,6 +139,14 @@ class DocumentFilenameFilter(MessageFilter):
             patched.append(a)
         return patched
 
+    def _has_removable(self, doc: types.Document) -> bool:
+        """The file name or the audio title/performer has a substring to remove."""
+        names = [filename_of(doc)]
+        for a in doc.attributes:
+            if isinstance(a, types.DocumentAttributeAudio):
+                names += [a.title, a.performer]
+        return self._remove_regex is not None and any(n and self._remove_regex.search(n) for n in names)
+
     async def _process_message(
         self, message: EventMessage, event_type: Type[EventLike]
     ) -> FilterResult[EventMessage]:
@@ -201,7 +209,7 @@ class DocumentFilenameFilter(MessageFilter):
     )
     async def _reupload(self, message, new_name, doc, attributes):
         async with downloaded_tempfile(
-            message, suffix=os.path.splitext(new_name)[1]
+            message, suffix=os.path.splitext(new_name)[1], original_goes=not self._has_removable(doc)
         ) as tmp_path:
             handle = await message._client.upload_file(
                 tmp_path, file_name=new_name

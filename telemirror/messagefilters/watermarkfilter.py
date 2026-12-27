@@ -202,7 +202,9 @@ class WatermarkRemovalFilter(MessageFilter):
         config: WatermarkConfig,
     ):
         """Return the re-uploaded file handle, or None on failure."""
-        photo_bytes: bytes = await download_media_with_retry(message, file=bytes)
+        photo_bytes: bytes = await download_media_with_retry(
+            message, original_goes=not config.remove_watermark, file=bytes
+        )
         output: Optional[bytes]
         if config.stamp_watermark:
             # removal, when on, inside the stamp step: one decode and one encode
@@ -230,7 +232,9 @@ class WatermarkRemovalFilter(MessageFilter):
     ):
         """Return the re-uploaded media, or None if nothing was produced."""
         with temp_path(".mp4") as tmp_out:
-            async with downloaded_tempfile(message, suffix=".mp4", copies=2) as tmp_in:
+            async with downloaded_tempfile(
+                message, suffix=".mp4", copies=2, original_goes=not config.remove_watermark
+            ) as tmp_in:
                 semaphore = _get_video_encode_semaphore(config.max_concurrent_video_encodes)
                 async with semaphore:
                     # removal, when on, inside the stamp's encode: one pass, not two

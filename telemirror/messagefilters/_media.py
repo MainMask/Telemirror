@@ -91,6 +91,42 @@ class CdnFileError(MediaDownloadError):
     ends the same. past_mode skips the post and tells the admins."""
 
 
+class FileNotServedError(MediaDownloadError):
+    """Telegram answered, but didn't give the file at any attempt. An open
+    source's original still goes by reference: see ``reupload_errors``."""
+
+
+# Open sources' posts (an album is one) with a file Telegram didn't give, and
+# since when: for a day its refusal of any of their files is taken at once —
+# a round of attempts for the post, not for each file, filter and target.
+_not_served: dict[tuple[int, int], float] = {}
+_NOT_SERVED_TTL_SEC = 24 * 3600
+# The last post with a file refused for a whole round, until Telegram gives any
+# file: another post's refused meanwhile is an outage, not the file.
+_refused_post: Optional[tuple[int, int]] = None
+
+
+def _post_key(message: EventMessage) -> tuple[int, int]:
+    return message.chat_id, getattr(message, "grouped_id", None) or message.id
+
+
+def _is_open(message: EventMessage) -> bool:
+    """The source is known to let its posts be copied by reference."""
+    chat = getattr(message, "chat", None)
+    return chat is not None and not getattr(chat, "noforwards", False) and not getattr(message, "noforwards", False)
+
+
+def _remembered(message: EventMessage) -> bool:
+    """In ``_not_served``, and not edited since (the file may be another one)."""
+    refused_at = _not_served.get(_post_key(message))
+    edited = getattr(message, "edit_date", None)
+    return (
+        refused_at is not None
+        and time.time() - refused_at < _NOT_SERVED_TTL_SEC
+        and not (edited and edited.timestamp() > refused_at)
+    )
+
+
 # The temp files being used, by path: what each will take on the disk in all.
 _disk_taken: dict[str, int] = {}
 # Until when a live post waits for a full disk, by its (chat, message): one wait
@@ -164,7 +200,7 @@ async def fetch_fresh_media(client, chat_id: int, ids):
     return [item.media for item in fresh_list]
 
 
-async def download_media_with_retry(message: EventMessage, **kwargs):
+async def download_media_with_retry(message: EventMessage, *, original_goes: bool = True, **kwargs):
     """``message._client.download_media(message=message, **kwargs)`` with spaced
     retries over transient Telegram file-serving errors.
 
@@ -187,13 +223,24 @@ async def download_media_with_retry(message: EventMessage, **kwargs):
     If the post-refresh retry itself hits a transient error, it falls back to
     whatever is left of the normal spaced-retry schedule below rather than
     giving up.
+
+    A file Telegram answered for at every attempt but didn't give raises
+    ``FileNotServedError``, in an open source's post at the first refusal if the
+    post is in ``_not_served``. Not when it's an outage (``_refused_post``), nor
+    with ``original_goes=False`` (the original has the source's mark to remove):
+    then it's a plain ``MediaDownloadError`` after a whole round.
     """
+    global _refused_post
     attempts = len(_DOWNLOAD_RETRY_DELAYS) + 1
+    remembered = original_goes and _remembered(message)
+    only_refused = True
     refreshed = False
     i = 0
     while i < attempts:
         try:
-            return await message._client.download_media(message=message, **kwargs)
+            downloaded = await message._client.download_media(message=message, **kwargs)
+            _refused_post = None
+            return downloaded
         except errors.FileReferenceExpiredError as e:
             link = private_message_link(message.chat_id, message.id)
             if refreshed:
@@ -241,9 +288,19 @@ async def download_media_with_retry(message: EventMessage, **kwargs):
             if not transient:
                 raise
             link = private_message_link(message.chat_id, message.id)
-            if i == attempts - 1:
-                raise MediaDownloadError(
-                    f"{link}: download failed after {attempts} attempts ({e})",
+            refused = is_collapsed_server_error(e)
+            only_refused = only_refused and refused
+            if i == attempts - 1 or (remembered and refused):
+                not_served = remembered and refused
+                if not remembered and only_refused:
+                    post = _post_key(message)
+                    if _refused_post in (None, post):
+                        _refused_post = post
+                        not_served = original_goes
+                        if _is_open(message):
+                            _not_served[post] = time.time()
+                raise (FileNotServedError if not_served else MediaDownloadError)(
+                    f"{link}: download failed after {i + 1} attempts ({e})",
                     message_id=message.id,
                 ) from e
             delay = _DOWNLOAD_RETRY_DELAYS[i]
@@ -281,6 +338,8 @@ def reupload_errors(
     A file on a CDN (``CdnFileError``) can't be downloaded at all: ``fallback``
     under ``strict_media_mode`` too — the original is better than no post.
     ``cdn_fallback=False``: there is no original to send, it propagates.
+    So for a file Telegram didn't give (``FileNotServedError``), if the source
+    is open: a protected one's original can't be sent.
 
     ``fallback`` may be a plain value or a ``callable(message) -> T`` for a
     case that needs the message to build it (e.g. a distinct failure sentinel).
@@ -306,7 +365,10 @@ def reupload_errors(
                     # the upload's network or server trouble: as the download's
                     e = MediaDownloadError(f"{link}: upload failed ({e})", message_id=message.id)
                 if isinstance(e, MediaDownloadError):
-                    if strict_media_mode.get() and not (cdn_fallback and isinstance(e, CdnFileError)):
+                    original_goes = isinstance(e, CdnFileError) or (
+                        isinstance(e, FileNotServedError) and _is_open(message)
+                    )
+                    if strict_media_mode.get() and not (cdn_fallback and original_goes):
                         raise e  # past_mode: keep the checkpoint put and retry the message
                     logger.warning(f"{media_error_fmt}: %s", log_arg(message), e)
                     return fallback(message) if callable(fallback) else fallback
@@ -518,16 +580,19 @@ def temp_path(suffix: str = ""):
 
 
 @asynccontextmanager
-async def downloaded_tempfile(message: EventMessage, suffix: str = "", copies: int = 1):
+async def downloaded_tempfile(
+    message: EventMessage, suffix: str = "", copies: int = 1, original_goes: bool = True
+):
     """Download ``message``'s media to a temp file, yield its path, always clean up.
-    ``copies``: how many times its size the caller takes on the disk."""
+    ``copies``: how many times its size the caller takes on the disk.
+    ``original_goes``: see `download_media_with_retry`."""
     size = getattr(getattr(getattr(message, "media", None), "document", None), "size", 0)
     if size:
         await ensure_disk_space(message, size * copies)
     with temp_path(suffix) as tmp_path:
         _disk_taken[tmp_path] = size * copies
         try:
-            await download_media_with_retry(message, file=tmp_path)
+            await download_media_with_retry(message, original_goes=original_goes, file=tmp_path)
             yield tmp_path
         finally:
             del _disk_taken[tmp_path]

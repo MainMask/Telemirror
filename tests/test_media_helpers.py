@@ -42,6 +42,7 @@ def test_downloaded_tempfile_cleans_up():
 
     class Msg:
         _client = FakeClient()
+        chat_id, id = -1001234567890, 42
 
     seen = {}
 
@@ -62,6 +63,7 @@ def test_downloaded_tempfile_cleans_up_on_error():
 
     class Msg:
         _client = FakeClient()
+        chat_id, id = -1001234567890, 42
 
     seen = {}
 
