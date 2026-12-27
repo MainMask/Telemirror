@@ -316,3 +316,68 @@ def test_audio_title_edge_cases(title, expected):
     f = DocumentFilenameFilter(suffix="@me", remove=["@src"])
     (audio,) = f._patched([types.DocumentAttributeAudio(duration=3, title=title)])
     assert audio.title == expected
+
+
+def _video_message(client, name, duration=900):
+    msg = _doc_message(client)
+    msg.media.document.mime_type = "video/mp4"
+    msg.media.document.attributes = [
+        types.DocumentAttributeVideo(duration=duration, w=1280, h=720),
+        types.DocumentAttributeFilename(file_name=name),
+    ]
+    return msg
+
+
+def test_video_is_not_uploaded_again_for_the_suffix_alone():
+    f = DocumentFilenameFilter(suffix="@CitadelClan", remove=["@donor"], suffix_videos=False)
+    client = _WorkingClient()
+    msg = _video_message(client, "lesson.mp4")
+    media = msg.media
+
+    result = run(f._process_message(msg, events.NewMessage.Event))
+
+    assert result[0] is FilterAction.CONTINUE
+    assert client.download_calls == 0
+    assert msg.media is media
+
+
+@pytest.mark.parametrize("name, suffix_videos", [("lesson @donor.mp4", False), ("lesson.mp4", True)])
+def test_video_is_still_renamed(name, suffix_videos):
+    """With the donor's mark in the name — always; by default — any."""
+    f = DocumentFilenameFilter(suffix="@CitadelClan", remove=["@donor"], suffix_videos=suffix_videos)
+    client = _WorkingClient()
+    msg = _video_message(client, name)
+
+    run(f._process_message(msg, events.NewMessage.Event))
+
+    assert client.download_calls == 1
+    assert msg.media.attributes[-1].file_name == "lesson - @CitadelClan.mp4"
+
+
+def test_without_suffix_videos_other_files_and_uploaded_videos_get_the_suffix():
+    f = DocumentFilenameFilter(suffix="@CitadelClan", suffix_videos=False)
+    client = _WorkingClient()
+    pdf = _doc_message(client)
+    video = _video_message(client, "lesson.mp4")
+    video.media = types.InputMediaUploadedDocument(
+        file="handle", mime_type="video/mp4", attributes=video.media.document.attributes
+    )
+
+    run(f._process_message(pdf, events.NewMessage.Event))
+    run(f._process_message(video, events.NewMessage.Event))
+
+    assert pdf.media.attributes[-1].file_name == "lecture - @CitadelClan.pdf"
+    assert video.media.attributes[-1].file_name == "lesson - @CitadelClan.mp4"
+    assert client.download_calls == 1
+
+
+@pytest.mark.parametrize("mime, uploads", [("video/quicktime", 0), ("video/x-matroska", 1)])
+def test_only_a_video_played_in_the_chat_goes_without_the_suffix(mime, uploads):
+    """An .mkv is shown as a file, with its name."""
+    client = _WorkingClient()
+    msg = _video_message(client, "lesson.mkv")
+    msg.media.document.mime_type = mime
+
+    run(DocumentFilenameFilter(suffix="@me", suffix_videos=False)._process_message(msg, events.NewMessage.Event))
+
+    assert client.download_calls == uploads

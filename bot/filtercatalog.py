@@ -23,7 +23,8 @@ FILTER_ARGS: dict[str, tuple] = {
     "StripFooterFilter": (("max_lines", "number", 3),),
     "ForwardFormatFilter": (("format", "text", None),),
     "MappedNameForwardFormat": (("mapped", "map", None), ("format", "text", None)),
-    "DocumentFilenameFilter": (("suffix", "text", ""), ("remove", "list", None)),
+    "DocumentFilenameFilter": (("suffix", "text", ""), ("remove", "list", None),
+                               ("suffix_videos", "bool", True)),
     # The rest of telemirror.watermark.processor.WatermarkConfig, with its defaults.
     "WatermarkRemovalFilter": (("remove_watermark", "bool", True), ("stamp_watermark", "bool", True),
                                ("template_path", "text", None), ("match_threshold", "number", 0.31),
@@ -111,6 +112,7 @@ ARG_LABELS = {
     "filter_by_id_mention": "убирать упоминания людей без @имени", "skip_mention": "и с @упоминаниями",
     "max_lines": "срезать строк со ссылками, не больше", "format": "вид подписи", "mapped": "имена каналов",
     "suffix": "добавлять к имени", "remove": "убирать из имени",
+    "suffix_videos": "добавлять к имени и у видео (выкл. — не перезаливать их ради этого)",
     "remove_watermark": "убирать знак источника", "stamp_watermark": "ставить свой знак",
     "template_path": "образец знака источника (файл на сервере)", "match_threshold": "точность поиска знака",
     "channels": "только для источников",

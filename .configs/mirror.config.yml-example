@@ -111,4 +111,5 @@ directions:
       #     remove:                  #   substrings stripped from the filename (case-insensitive)
       #       - "@promo"
       #       - "promo"
+      #     suffix_videos: true      #   false: don't re-upload a video just to add the suffix
       #                              # Place after WatermarkRemovalFilter / RestrictSavingContentBypassFilter.

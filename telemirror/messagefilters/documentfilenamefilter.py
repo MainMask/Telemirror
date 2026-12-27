@@ -21,6 +21,11 @@ from .base import FilterAction, FilterResult, MessageFilter
 logger = logging.getLogger(__name__)
 
 
+# Videos the chat shows in a player, without the file name; an .mkv or .avi is
+# shown as a file.
+_PLAYED_IN_CHAT = ("video/mp4", "video/quicktime")
+
+
 def _is_media_like(attributes) -> bool:
     """Stickers, voice notes, round videos and GIFs: media the user sees no
     file name for in the chat, only once saved. Telegram still attaches a
@@ -55,15 +60,19 @@ class DocumentFilenameFilter(MessageFilter):
             title too.
         remove (list[str]): substrings stripped from the filename and the
             audio title/performer.
+        suffix_videos (bool): False — an MP4/MOV video isn't downloaded and uploaded
+            again just for the suffix (its name isn't seen in the chat): it
+            passes through unless its name has a substring to remove.
     """
 
     mutates_content = True
     consumes_media = True
 
     def __init__(
-        self, suffix: str = "", remove: Optional[list[str]] = None
+        self, suffix: str = "", remove: Optional[list[str]] = None, suffix_videos: bool = True
     ) -> None:
         self._suffix = suffix
+        self._suffix_videos = suffix_videos
         self._remove_regex = None
         if remove:
             alternation = "|".join(
@@ -154,7 +163,12 @@ class DocumentFilenameFilter(MessageFilter):
             return FilterResult(FilterAction.CONTINUE, message)
 
         new_name = self._rename(old_name, _is_media_like(doc.attributes))
-        if new_name == old_name:
+        if new_name == old_name or (
+            not self._suffix_videos
+            and doc.mime_type in _PLAYED_IN_CHAT
+            and any(isinstance(a, types.DocumentAttributeVideo) for a in doc.attributes)
+            and self._rename(old_name, media_like=True) == old_name  # nothing to remove
+        ):
             return FilterResult(FilterAction.CONTINUE, message)
 
         result = cached_media_result(self._cache, message)
