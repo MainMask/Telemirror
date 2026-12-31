@@ -12,6 +12,7 @@ from ..watermark.processor import (
     async_remove_watermark_from_video,
     async_stamp_watermark_on_image,
     async_stamp_watermark_on_video,
+    async_video_info,
     estimate_stamp_encode_s,
 )
 from ._media import (
@@ -21,6 +22,7 @@ from ._media import (
     cached_reupload,
     download_media_with_retry,
     downloaded_tempfile,
+    filename_of,
     reupload_errors,
     temp_path,
 )
@@ -135,14 +137,6 @@ class WatermarkRemovalFilter(MessageFilter):
                     None,
                 )
             if video_attr is not None:
-                max_duration = config.stamp_video_max_duration_s
-                max_encode_s = config.stamp_video_max_encode_s
-                est_encode_s = estimate_stamp_encode_s(
-                    video_attr.w or 0,
-                    video_attr.h or 0,
-                    video_attr.duration or 0,
-                    config.stamp_video_encode_realtime_ratio,
-                )
                 if doc.size > UPLOAD_LIMIT_BYTES:
                     logger.info(
                         "WatermarkRemovalFilter: skipping %.2f GB video (chat_id=%s) — "
@@ -150,28 +144,12 @@ class WatermarkRemovalFilter(MessageFilter):
                         doc.size / 1024**3,
                         message.chat_id,
                     )
-                elif max_duration > 0 and (video_attr.duration or 0) > max_duration:
-                    logger.info(
-                        "WatermarkRemovalFilter: %.0fs video exceeds the %.0fs re-encode "
-                        "limit (chat_id=%s) — forwarded as-is without watermark",
-                        video_attr.duration,
-                        max_duration,
-                        message.chat_id,
+                elif not self._over_limits(
+                    config, message, video_attr.w or 0, video_attr.h or 0, video_attr.duration or 0
+                ):
+                    handle = await self._process_video(
+                        message, config, doc, measure=not video_attr.duration
                     )
-                elif max_encode_s > 0 and est_encode_s > max_encode_s:
-                    logger.info(
-                        "WatermarkRemovalFilter: %dx%d %.0fs video — predicted re-encode "
-                        "≈%.0fs over the %.0fs budget (chat_id=%s) — forwarded as-is "
-                        "without watermark",
-                        video_attr.w or 0,
-                        video_attr.h or 0,
-                        video_attr.duration or 0,
-                        est_encode_s,
-                        max_encode_s,
-                        message.chat_id,
-                    )
-                else:
-                    handle = await self._process_video(message, config, doc)
         elif isinstance(
             message.media,
             (types.InputMediaUploadedPhoto, types.InputMediaUploadedDocument),
@@ -189,6 +167,40 @@ class WatermarkRemovalFilter(MessageFilter):
             message.media = handle
 
         return FilterResult(FilterAction.CONTINUE, message)
+
+    @staticmethod
+    def _over_limits(
+        config: WatermarkConfig, message: EventMessage, w: int, h: int, duration: float
+    ) -> bool:
+        """Too long, or too costly, a video to re-encode."""
+        max_duration = config.stamp_video_max_duration_s
+        max_encode_s = config.stamp_video_max_encode_s
+        est_encode_s = estimate_stamp_encode_s(
+            w, h, duration, config.stamp_video_encode_realtime_ratio
+        )
+        if max_duration > 0 and duration > max_duration:
+            logger.info(
+                "WatermarkRemovalFilter: %.0fs video exceeds the %.0fs re-encode "
+                "limit (chat_id=%s) — forwarded as-is without watermark",
+                duration,
+                max_duration,
+                message.chat_id,
+            )
+            return True
+        if max_encode_s > 0 and est_encode_s > max_encode_s:
+            logger.info(
+                "WatermarkRemovalFilter: %dx%d %.0fs video — predicted re-encode "
+                "≈%.0fs over the %.0fs budget (chat_id=%s) — forwarded as-is "
+                "without watermark",
+                w,
+                h,
+                duration,
+                est_encode_s,
+                max_encode_s,
+                message.chat_id,
+            )
+            return True
+        return False
 
     @cached_reupload()
     @reupload_errors(
@@ -229,12 +241,26 @@ class WatermarkRemovalFilter(MessageFilter):
         message: EventMessage,
         config: WatermarkConfig,
         doc: types.Document,
+        measure: bool = False,
     ):
-        """Return the re-uploaded media, or None if nothing was produced."""
+        """Return the re-uploaded media, or None if nothing was produced.
+        ``measure``: the post doesn't tell the video's length, so the limits are
+        checked by the file; over them, it is uploaded as it is (downloaded
+        already: no filter or target after this one downloads it again)."""
         with temp_path(".mp4") as tmp_out:
             async with downloaded_tempfile(
                 message, suffix=".mp4", copies=2, original_goes=not config.remove_watermark
             ) as tmp_in:
+                if measure and (info := await async_video_info(tmp_in)) and self._over_limits(
+                    config, message, *info
+                ):
+                    return types.InputMediaUploadedDocument(
+                        file=await message._client.upload_file(
+                            tmp_in, file_name=filename_of(doc) or os.path.basename(tmp_in)
+                        ),
+                        mime_type=doc.mime_type,
+                        attributes=doc.attributes,
+                    )
                 semaphore = _get_video_encode_semaphore(config.max_concurrent_video_encodes)
                 async with semaphore:
                     # removal, when on, inside the stamp's encode: one pass, not two

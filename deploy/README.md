@@ -263,7 +263,8 @@ The selfcheck says when `bootstrap.sh` is due (⚠️ Юниты systemd: отл
   removal and stamp together — and forwarding everything else waits while it
   runs. A video is only re-encoded when it's ≤ `stamp_video_max_duration_s`
   (300 s) long and its predicted encode time fits `stamp_video_max_encode_s`
-  (180 s); anything over is forwarded as-is, unwatermarked. The prediction
+  (180 s); anything over is forwarded as-is, unwatermarked (a post that gives no
+  length: by the downloaded file's own). The prediction
   scales `stamp_video_encode_realtime_ratio` (0.73: measured at 1080p on a
   1-vCPU host) by resolution and assumes ~30 fps, so a 60 fps clip takes about
   twice as long as predicted. To watermark longer clips, raise the budget or

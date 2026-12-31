@@ -9,7 +9,7 @@ from telethon import events
 from telethon.tl import types
 
 import telemirror.messagefilters.watermarkfilter as wf
-from telemirror.messagefilters import MediaDownloadError
+from telemirror.messagefilters import DocumentFilenameFilter, MediaDownloadError
 from tests.conftest import make_message, run
 
 CHAT_ID = -1000000001000  # == chat_id of make_message(channel_id=1000)
@@ -198,6 +198,87 @@ def test_cheap_hd_video_still_stamped(monkeypatch):
     assert calls == {"remove": 0, "stamp": 1}
     assert isinstance(res.media, types.InputMediaUploadedDocument)
     assert res.media.file == "HANDLE"
+
+
+class _UploadClient(_Client):
+    async def upload_file(self, data, file_name=None):
+        self.uploaded, self.file_name = data, file_name
+        return "HANDLE"
+
+
+def _unknown_length_message(client, monkeypatch, real, noforwards):
+    """A video posted with a length of 0 s and a size of 1x1; `real`: the file's own."""
+    probed = []
+
+    async def _info(path):
+        probed.append(path)
+        return real
+
+    monkeypatch.setattr(wf, "async_video_info", _info)
+    msg = _video_message(client)
+    msg.media.document.attributes = [
+        types.DocumentAttributeVideo(duration=0, w=1, h=1),
+        types.DocumentAttributeFilename("lesson.mov"),
+    ]
+    msg.media.document.mime_type = "video/quicktime"
+    msg.noforwards = noforwards
+    msg._chat = types.Channel(id=1000, title="t", photo=None, date=None, noforwards=noforwards)
+    return msg, probed
+
+
+@pytest.mark.parametrize("noforwards", [False, True])
+def test_unknown_length_long_video_is_uploaded_unstamped(monkeypatch, noforwards):
+    """The file is downloaded already, to measure it: not once more by a later filter."""
+    calls = _video_spies(monkeypatch)
+    client = _UploadClient()
+    msg, probed = _unknown_length_message(client, monkeypatch, (1280, 720, 9848.0), noforwards)
+    attributes = msg.media.document.attributes
+    _, res = _run({}, msg)
+    assert calls == {"remove": 0, "stamp": 0}
+    assert client.downloaded == 1
+    assert client.uploaded == probed[0]  # the downloaded file itself
+    assert client.file_name == "lesson.mov"
+    assert isinstance(res.media, types.InputMediaUploadedDocument)
+    assert (res.media.file, res.media.mime_type) == ("HANDLE", "video/quicktime")
+    assert res.media.attributes == attributes
+
+
+def test_unknown_length_long_video_is_downloaded_once_for_all_targets_and_the_rename(monkeypatch):
+    _video_spies(monkeypatch)
+    client = _UploadClient()
+    stamp, rename = wf.WatermarkRemovalFilter(), DocumentFilenameFilter(suffix="@Us")
+    for _ in range(2):  # the filters run once per target, on a copy of the post
+        msg, _ = _unknown_length_message(client, monkeypatch, (1280, 720, 9848.0), noforwards=False)
+        _, res = run(stamp._process_message(msg, events.NewMessage.Event))
+        _, res = run(rename._process_message(res, events.NewMessage.Event))
+        name = next(a.file_name for a in res.media.attributes if isinstance(a, types.DocumentAttributeFilename))
+        assert "@Us" in name and name.endswith(".mov")
+    assert client.downloaded == 1
+
+
+def test_unknown_length_costly_video_is_not_stamped(monkeypatch):
+    calls = _video_spies(monkeypatch)
+    msg, _ = _unknown_length_message(_UploadClient(), monkeypatch, (3840, 2160, 200.0), noforwards=False)
+    _run({}, msg)
+    assert calls == {"remove": 0, "stamp": 0}
+
+
+@pytest.mark.parametrize("real", [(1280, 720, 60.0), None])  # None: the file doesn't tell either
+def test_unknown_length_short_video_is_stamped(monkeypatch, real):
+    calls = _video_spies(monkeypatch)
+    msg, _ = _unknown_length_message(_UploadClient(), monkeypatch, real, noforwards=True)
+    _, res = _run({"remove_watermark": False}, msg)
+    assert calls == {"remove": 0, "stamp": 1}
+    assert res.media.mime_type == "video/mp4"
+
+
+def test_known_length_is_not_measured(monkeypatch):
+    _video_spies(monkeypatch)
+    msg, probed = _unknown_length_message(_UploadClient(), monkeypatch, (2, 2, 9848.0), noforwards=False)
+    msg.media.document.attributes[0].duration = 3
+    _, res = _run({}, msg)
+    assert probed == []
+    assert isinstance(res.media, types.InputMediaUploadedDocument)
 
 
 # ── stamp_watermark toggle ───────────────────────────────────────────────────

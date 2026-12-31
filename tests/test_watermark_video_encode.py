@@ -470,3 +470,18 @@ def test_a_failed_stamp_still_removes_the_donors_watermark(monkeypatch):
     msg = _encode_video_message(3)
     media = run(f._process_video(msg, f._config, msg.media.document))
     assert removed and media.file == "HANDLE"
+
+
+def test_video_info_reads_the_files_own_size_and_length(tmp_path):
+    path = tmp_path / "v.mp4"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=64x48:rate=10:duration=2", str(path)],
+        check=True,
+    )
+    assert run(processor.async_video_info(str(path))) == (64, 48, pytest.approx(2, abs=0.2))
+
+
+def test_video_info_of_an_unreadable_file_is_none(tmp_path):
+    path = tmp_path / "v.mp4"
+    path.write_bytes(b"not a video")
+    assert run(processor.async_video_info(str(path))) is None

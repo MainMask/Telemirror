@@ -1,6 +1,7 @@
 import asyncio
 import functools
 import io
+import json
 import logging
 import math
 import os
@@ -402,6 +403,26 @@ def estimate_stamp_encode_s(w: int, h: int, duration_s: float, ratio: float) -> 
     if ratio <= 0 or w <= 0 or h <= 0 or duration_s <= 0:
         return 0.0
     return (w * h) / (1920 * 1080) * duration_s / ratio
+
+
+def _video_info(path: str) -> Optional[tuple[int, int, float]]:
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+             "stream=width,height:format=duration", "-of", "json", path],
+            capture_output=True, check=True, timeout=60,
+        ).stdout
+        info = json.loads(out)
+        return info["streams"][0]["width"], info["streams"][0]["height"], float(info["format"]["duration"])
+    except (OSError, subprocess.SubprocessError, ValueError, LookupError) as e:
+        logger.warning("Could not read the video's size and length: %s (%s)", path, e)
+        return None
+
+
+async def async_video_info(path: str) -> Optional[tuple[int, int, float]]:
+    """The file's own (width, height, seconds): the post's may be 1x1 and 0.
+    None: the file doesn't tell."""
+    return await asyncio.to_thread(_video_info, path)
 
 
 def _ffmpeg_timeout(duration_s: float) -> float:
