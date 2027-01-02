@@ -141,6 +141,19 @@ def test_a_protected_source_is_still_retried_in_full(strict_media):
         assert client.calls == ROUND * rounds
 
 
+def test_a_protected_sources_refused_file_is_told_from_an_outage(strict_media):
+    """The replay skips the first after one more round; refused the next post too, it's
+    Telegram that is down: that one is retried in full."""
+    first, second = _post(_Client(), _photo(1), protected=True), _post(_Client(), _photo(2), protected=True)
+    second.id = 2
+    with pytest.raises(_media.FileNotServedError):
+        _run(_chain(), first)
+    for _ in range(2):
+        with pytest.raises(MediaDownloadError) as e:
+            _run(_chain(), second)
+        assert not isinstance(e.value, _media.FileNotServedError)
+
+
 @pytest.mark.parametrize("protect", ["message", "unknown chat"])
 def test_a_post_not_known_to_be_open_is_still_retried(strict_media, protect):
     post = _post(_Client(), _photo())

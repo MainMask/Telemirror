@@ -13,6 +13,7 @@ from telemirror._patch import sending
 class _Client:
     def __init__(self, expire_once=False):
         self.uploads = 0
+        self.media = []
         self.expire_once = expire_once
         self.error = errors.FileReferenceExpiredError
 
@@ -28,6 +29,11 @@ class _Client:
     async def __call__(self, request):
         if isinstance(request, functions.messages.UploadMediaRequest):
             self.uploads += 1
+            self.media.append(request.media)
+            if isinstance(request.media, types.InputMediaUploadedDocument):
+                return types.MessageMediaDocument(
+                    document=types.Document(id=self.uploads, access_hash=0, file_reference=b"r", date=None,
+                                            mime_type=request.media.mime_type, size=1, dc_id=1, attributes=[]))
             return types.MessageMediaPhoto(
                 photo=types.Photo(id=self.uploads, access_hash=0, file_reference=b"r",
                                   date=None, sizes=[], dc_id=1))
@@ -87,3 +93,16 @@ def test_another_bad_request_keeps_the_conversion():
         asyncio.run(sending._send_album(client, 2, files, caption=["", ""], formatting_entities=[[], []]))
     assert not isinstance(caught.value, errors.FileReferenceExpiredError)
     assert client.uploads == 2
+
+
+def test_a_reuploaded_silent_video_stays_a_video():
+    """Without the flag Telegram makes it a GIF, which an album can't hold
+    (MediaInvalidError: the whole album lost)."""
+    client = _Client()
+    files = [
+        types.InputMediaUploadedDocument(
+            file=types.InputFile(id=i, parts=1, name="f", md5_checksum=""), mime_type=mime, attributes=[])
+        for i, mime in ((201, "video/mp4"), (202, "audio/mpeg"))
+    ]
+    asyncio.run(sending._send_album(client, 1, files, caption=["", ""], formatting_entities=[[], []]))
+    assert [bool(m.nosound_video) for m in client.media] == [True, False]

@@ -24,7 +24,13 @@ from telemirror.account import open_account
 from telemirror.config import CHAT_MAPPING, DB_URL, LOG_LEVEL, TELEMIRROR_PROJECT
 from telemirror.directions import DirectionConfig
 from telemirror.messagefilters import FilterAction, MediaDownloadError
-from telemirror.messagefilters._media import DISK_MIN_FREE, CdnFileError, DiskSpaceError, VideoCutError
+from telemirror.messagefilters._media import (
+    DISK_MIN_FREE,
+    CdnFileError,
+    DiskSpaceError,
+    FileNotServedError,
+    VideoCutError,
+)
 from telemirror.mirroring import (
     LINK_UNRESOLVED, EventProcessor, PostNotCopiedYet, SendLater, caption_too_long, discussion_post_id,
 )
@@ -58,6 +64,10 @@ _RETRY_DELAY = 3  # seconds between reconnect attempts
 # hold the live mirror down for hours).
 _MEDIA_RETRY_WAIT = 120  # seconds between retries
 _MEDIA_RETRY_LIMIT = 5
+# A file refused for a whole round (`FileNotServedError`): more rounds never
+# helped a dead one; the second, much later, is for an outage of Telegram's.
+_NOT_SERVED_RETRY_WAIT = 3600
+_NOT_SERVED_RETRY_LIMIT = 1
 _DISK_RETRY_WAIT = 60  # seconds between looks for room on a full disk
 # The admins are told of a full disk at most this often: each pair of a drip
 # meets it, and free space may hover around the limit.
@@ -670,7 +680,7 @@ async def _replay_with_retry(
     (mirroring re-raises both flood types). The checkpoint is saved as we go,
     so after sleeping we resume from where we left off.
     """
-    media, flood, transient, disk = _Stall(), _Stall(), _Stall(), _Stall()
+    media, refused, flood, transient, disk = _Stall(), _Stall(), _Stall(), _Stall(), _Stall()
     assert cfgs[0].past_mode is not None
     unit = "past" if cfgs[0].past_mode.drip_interval is None else "live"
     while True:
@@ -716,27 +726,32 @@ async def _replay_with_retry(
                     turns.give((source_id, target_id))
                 await asyncio.sleep(_DISK_RETRY_WAIT)
                 continue
-            media_failures = media.bump(await database.get_past_mode_checkpoint(source_id, target_id))
-            hopeless = isinstance(e, (VideoCutError, CdnFileError))
-            if hopeless or media_failures > _MEDIA_RETRY_LIMIT:
+            stall, limit, wait = media, _MEDIA_RETRY_LIMIT, _MEDIA_RETRY_WAIT
+            if isinstance(e, (VideoCutError, CdnFileError)):
+                limit = 0
+            elif isinstance(e, FileNotServedError):
+                # counted apart: another failure doesn't take its second round
+                stall, limit, wait = refused, _NOT_SERVED_RETRY_LIMIT, _NOT_SERVED_RETRY_WAIT
+            media_failures = stall.bump(await database.get_past_mode_checkpoint(source_id, target_id))
+            if media_failures > limit:
                 if e.message_id is None:
                     raise  # can't skip what we can't name
                 # failed_message_id is the message_id as raised
                 # (see MediaDownloadError.__init__), so this is never None here.
                 assert e.failed_message_id is not None
-                tried = "" if hopeless else f"{_MEDIA_RETRY_LIMIT} retries didn't help, "
+                tried = f"{limit} retries didn't help, " if limit else ""
                 logger.error(f"{e} — {tried}skipping message {e.failed_message_id} and moving on")
                 await _notify_skipped(source_id, e.failed_message_id, unit, logger, key, e)
                 await database.set_past_mode_checkpoint(source_id, target_id, e.message_id)
-                media.n, media.at = 0, e.message_id
+                stall.n, stall.at = 0, e.message_id
                 continue
             logger.warning(
-                f"{e} — waiting {_MEDIA_RETRY_WAIT}s and retrying from the checkpoint "
-                f"({media_failures}/{_MEDIA_RETRY_LIMIT})"
+                f"{e} — waiting {wait}s and retrying from the checkpoint "
+                f"({media_failures}/{limit})"
             )
             if turns is not None:
                 turns.give((source_id, target_id))
-            await asyncio.sleep(_MEDIA_RETRY_WAIT)
+            await asyncio.sleep(wait)
 
 
 async def _edit_links_pass(

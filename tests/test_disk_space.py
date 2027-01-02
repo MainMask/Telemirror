@@ -16,7 +16,14 @@ from telemirror import past
 from telemirror.directions import DirectionConfig, PastModeConfig
 from telemirror.messagefilters import EmptyMessageFilter, MediaDownloadError, _media
 from telemirror.messagefilters import restrictsavingfilter as rsf
-from telemirror.messagefilters._media import UPLOAD_LIMIT_BYTES, CdnFileError, DiskSpaceError, VideoCutError
+from telemirror.messagefilters import watermarkfilter as wf
+from telemirror.messagefilters._media import (
+    UPLOAD_LIMIT_BYTES,
+    CdnFileError,
+    DiskSpaceError,
+    FileNotServedError,
+    VideoCutError,
+)
 from telemirror.messagefilters.base import FilterAction
 from telemirror.misc import videosplit
 from telemirror.storage import InMemoryDatabase
@@ -165,7 +172,10 @@ def test_a_disk_filled_during_the_download_is_retried(disk, strict_media):
     assert error.value.message_id == 1 and error.value.full is None
 
 
-@pytest.mark.parametrize("error", [ConnectionError("drop"), ValueError("Request was unsuccessful 6 time(s)")])
+@pytest.mark.parametrize("error", [
+    ConnectionError("drop"), ValueError("Request was unsuccessful 6 time(s)"),
+    RuntimeError("Failed to upload file part 1485."),  # Telethon's, for a part answered with False
+])
 def test_an_upload_telegram_didnt_take_is_retried_by_the_replay(disk, strict_media, error):
     """As a download: the post was skipped for good, its failure only logged."""
     class Client(_Client):
@@ -174,6 +184,32 @@ def test_an_upload_telegram_didnt_take_is_retried_by_the_replay(disk, strict_med
 
     with pytest.raises(MediaDownloadError, match="upload failed"):
         _filter(Client(), GB)
+
+
+def test_a_part_telegram_didnt_take_sends_the_original_if_it_can_go(disk, strict_media, monkeypatch):
+    """Not the whole post lost after the replay's retries, for our stamp."""
+    class Client(_Client):
+        async def upload_file(self, path, file_name=None):
+            raise RuntimeError("Failed to upload file part 1485.")
+
+    async def stamped(*args, **kwargs):
+        return True
+
+    monkeypatch.setattr(wf, "async_stamp_watermark_on_video", stamped)
+    post = _post(Client(), GB)
+    post.media.document.attributes = [types.DocumentAttributeVideo(duration=5, w=10, h=10)]
+    media = post.media
+    action, post = run(wf.WatermarkRemovalFilter(remove_watermark=False).process(post, events.NewMessage.Event))
+    assert action is FilterAction.CONTINUE and post.media is media
+
+
+def test_another_error_of_the_upload_is_not_retried(disk, strict_media):
+    class Client(_Client):
+        async def upload_file(self, path, file_name=None):
+            raise RuntimeError("a bug")
+
+    action, _ = _filter(Client(), GB)
+    assert action is FilterAction.DISCARD
 
 
 def test_a_disk_filled_during_the_cut_is_told_apart(monkeypatch, tmp_path):
@@ -236,6 +272,7 @@ def test_the_pause_is_told_once_an_hour(replay):
     (DiskSpaceError("filled", message_id=77, full=None), 6, "не хватило места"),
     (VideoCutError("codec", message_id=77), 1, "разрезать его на части не удалось"),
     (CdnFileError("cdn", message_id=77), 1, "CDN"),
+    (FileNotServedError("refused", message_id=77), 2, "Telegram так и не отдал"),
     (MediaDownloadError("timeout", message_id=77), 6, "Telegram так и не отдал"),
     (MediaDownloadError("wait 7 seconds", message_id=77), 6, "Причина: wait 7 seconds"),
 ])
@@ -243,6 +280,29 @@ def test_a_skipped_post_is_told_with_its_own_reason(replay, error, tries, reason
     notices, checkpoint = replay([error] * tries)
     assert checkpoint == 77
     assert len(notices) == 1 and reason in notices[0]
+
+
+def test_a_file_served_on_the_second_round_isnt_skipped(replay):
+    """Telegram was down for less than an hour, not the file dead."""
+    notices, checkpoint = replay([FileNotServedError("refused", message_id=77)])
+    assert notices == [] and checkpoint is None
+
+
+def test_the_second_round_of_a_refused_file_comes_an_hour_later(replay, disk):
+    """An outage of an hour doesn't cost the post it began at."""
+    replay([FileNotServedError("refused", message_id=77)])
+    assert disk.slept == 3600
+
+
+@pytest.mark.parametrize("other", [
+    MediaDownloadError("the network", message_id=77), DiskSpaceError("filled", message_id=77, full=None),
+])
+def test_another_failure_doesnt_take_the_refused_files_second_round(replay, other):
+    refused = FileNotServedError("refused", message_id=77)
+    notices, checkpoint = replay([other, other, refused])
+    assert notices == [] and checkpoint is None
+    notices, checkpoint = replay([other, refused, other, refused])
+    assert len(notices) == 1 and checkpoint == 77
 
 
 def test_the_pause_is_told_again_while_it_lasts(replay):

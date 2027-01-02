@@ -93,7 +93,8 @@ class CdnFileError(MediaDownloadError):
 
 class FileNotServedError(MediaDownloadError):
     """Telegram answered, but didn't give the file at any attempt. An open
-    source's original still goes by reference: see ``reupload_errors``."""
+    source's original still goes by reference: see ``reupload_errors``.
+    Otherwise past_mode tries one more round an hour later, then skips the post."""
 
 
 # Open sources' posts (an album is one) with a file Telegram didn't give, and
@@ -317,6 +318,11 @@ async def download_media_with_retry(message: EventMessage, *, original_goes: boo
             i += 1
 
 
+def _is_part_refused(e: BaseException) -> bool:
+    """Telegram answered False to a part of the upload: Telethon's bare RuntimeError."""
+    return isinstance(e, RuntimeError) and str(e).startswith("Failed to upload file part")
+
+
 def reupload_errors(
     fallback: Any,
     media_error_fmt: str,
@@ -360,7 +366,9 @@ def reupload_errors(
                     # filled meanwhile, by something else: not lost for that
                     e = DiskSpaceError(f"{link}: {e}", message_id=message.id, full=None)
                 elif strict_media_mode.get() and (
-                    isinstance(e, (ConnectionError, asyncio.TimeoutError)) or is_collapsed_server_error(e)
+                    isinstance(e, (ConnectionError, asyncio.TimeoutError))
+                    or is_collapsed_server_error(e)
+                    or (_is_part_refused(e) and not cdn_fallback)  # else the original goes
                 ):
                     # the upload's network or server trouble: as the download's
                     e = MediaDownloadError(f"{link}: upload failed ({e})", message_id=message.id)

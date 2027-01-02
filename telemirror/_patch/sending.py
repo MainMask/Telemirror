@@ -1008,6 +1008,10 @@ async def _send_album(
             progress_callback=used_callback,
             nosound_video=True,
         )
+        if isinstance(fm, types.InputMediaUploadedDocument) and fm.mime_type.startswith("video/"):
+            # One a filter uploaded comes back as it is, without the flag: a silent
+            # video would become a GIF, which an album can't hold.
+            fm.nosound_video = True
         key = None
         if isinstance(fm, (types.InputMediaUploadedPhoto, types.InputMediaUploadedDocument)):
             key = (type(fm), fm.file.id, getattr(fm, "mime_type", None), supports_streaming)
